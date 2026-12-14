@@ -3,9 +3,11 @@
 //! 平台的 `Device` 在 open 时自动注册可用的后端；也可以手动
 //! `monitor.register_gpu(Box::new(Nvml::open()?))`。
 
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) mod dylib;
 #[cfg(any(target_os = "linux", windows))]
 mod nvml;
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) mod runtime_pm;
 
 #[cfg(any(target_os = "linux", windows))]

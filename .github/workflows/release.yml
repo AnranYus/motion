@@ -1,0 +1,288 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish (e.g. v0.1.0)"
+        type: string
+        required: true
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    name: verify tag & version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Check tag matches Cargo.toml version
+        id: meta
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "::error::Tag '$TAG' must match v<major>.<minor>.<patch> (optional -prerelease)"
+              exit 1
+              ;;
+          esac
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::Failed to read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag '$TAG' does not match Cargo.toml workspace version '$version'"
+            exit 1
+          fi
+          prerelease=false
+          case "$version" in
+            *-*) prerelease=true ;;
+          esac
+          {
+            echo "tag=$TAG"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  validate:
+    needs: [check-version]
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.check-version.outputs.tag }}
+
+  build-gnu:
+    name: build (${{ matrix.target }})
+    needs: [check-version]
+    runs-on: ubuntu-24.04
+    container:
+      # Debian 12 (glibc 2.36 baseline) for broad distro compatibility with runtime NVML dlopen.
+      image: public.ecr.aws/docker/library/rust:1-bookworm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            cross: "false"
+          - target: aarch64-unknown-linux-gnu
+            cross: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check-version.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          set -eu
+          apt-get update
+          pkgs="cmake"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            pkgs="$pkgs gcc-aarch64-linux-gnu qemu-user"
+          fi
+          apt-get install -y --no-install-recommends $pkgs
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p motion-server -p motion-agent
+
+      - name: Smoke test binaries
+        run: |
+          set -eu
+          bin_dir="target/${{ matrix.target }}/release"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "$bin_dir/motion-server" --version
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "$bin_dir/motion-agent" --version
+          else
+            "$bin_dir/motion-server" --version
+            "$bin_dir/motion-agent" --version
+          fi
+
+      - name: Package tarball
+        env:
+          TAG: ${{ needs.check-version.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          name="motion-${TAG}-${TARGET}"
+          stage="dist/${name}"
+          mkdir -p "$stage/deploy" "$stage/docs"
+          install -m 755 "target/${TARGET}/release/motion-server" "$stage/"
+          install -m 755 "target/${TARGET}/release/motion-agent" "$stage/"
+          install -m 755 deploy/install.sh "$stage/deploy/"
+          install -m 644 deploy/motion-server.service deploy/motion-agent.service "$stage/deploy/"
+          install -m 644 README.md "$stage/"
+          install -m 644 docs/api.md "$stage/docs/"
+          tar -C dist -czf "dist/${name}.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/motion-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  build-musl:
+    name: build (${{ matrix.target }})
+    needs: [check-version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner_env: ""
+          - target: aarch64-unknown-linux-musl
+            runner_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check-version.outputs.tag }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: Build static release binaries
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p motion-server -p motion-agent
+
+      - name: Verify static linking and smoke test
+        env:
+          TARGET: ${{ matrix.target }}
+          RUNNER_VAR: ${{ matrix.runner_env }}
+        run: |
+          set -eu
+          bin_dir="target/${TARGET}/release"
+          for bin in motion-server motion-agent; do
+            info=$(file "$bin_dir/$bin")
+            echo "$info"
+            echo "$info" | grep -qi "static"
+          done
+          runner=""
+          if [ -n "$RUNNER_VAR" ]; then
+            runner="${!RUNNER_VAR:-}"
+          fi
+          $runner "$bin_dir/motion-server" --version
+          $runner "$bin_dir/motion-agent" --version
+
+      - name: Package tarball
+        env:
+          TAG: ${{ needs.check-version.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          name="motion-${TAG}-${TARGET}"
+          stage="dist/${name}"
+          mkdir -p "$stage/deploy" "$stage/docs"
+          install -m 755 "target/${TARGET}/release/motion-server" "$stage/"
+          install -m 755 "target/${TARGET}/release/motion-agent" "$stage/"
+          install -m 755 deploy/install.sh "$stage/deploy/"
+          install -m 644 deploy/motion-server.service deploy/motion-agent.service "$stage/deploy/"
+          install -m 644 README.md "$stage/"
+          install -m 644 docs/api.md "$stage/docs/"
+          tar -C dist -czf "dist/${name}.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/motion-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: publish GitHub Release
+    needs: [validate, check-version, build-gnu, build-musl]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.check-version.outputs.tag }}
+      PRERELEASE: ${{ needs.check-version.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate and verify SHA256SUMS
+        working-directory: release-assets
+        run: |
+          set -eu
+          sha256sum motion-*.tar.gz | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Create or update GitHub Release
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ### 产物说明
+
+          每个压缩包内包含 `motion-server`、`motion-agent`、systemd 服务文件与文档：
+
+          - `*-unknown-linux-gnu.tar.gz`：基于 Debian 12（glibc 2.36）构建，支持运行时 `dlopen` 加载 NVIDIA NVML。
+          - `*-unknown-linux-musl.tar.gz`：完全静态链接，无 glibc 版本依赖，适合群晖 DSM、Alpine 或老旧 Linux 发行版（静态链接下不加载 NVML，AMD/Intel DRM GPU 与其他指标不受影响）。
+          - 校验完整性：`sha256sum -c SHA256SUMS`
+          NOTES
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            args=(--title "motion $TAG" --generate-notes --notes-file "$RUNNER_TEMP/notes.md")
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* "${args[@]}"
+          fi
