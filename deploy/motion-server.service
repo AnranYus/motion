@@ -1,0 +1,25 @@
+[Unit]
+Description=motion monitoring server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/motion/server.env
+ExecStart=/usr/local/bin/motion-server
+# 以临时分配的非特权用户运行，数据目录 /var/lib/motion 由 systemd 创建并授权。
+DynamicUser=yes
+StateDirectory=motion
+WorkingDirectory=/var/lib/motion
+Restart=on-failure
+RestartSec=2
+# SIGTERM 后 server 会结束 SSE 连接、提交未落盘的写入再退出。
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

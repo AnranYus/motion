@@ -1,0 +1,11 @@
+[package]
+name = "motion-proto"
+description = "Wire protocol types shared by motion agents and server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive", "rc"] }
+
+[dev-dependencies]
+serde_json.workspace = true

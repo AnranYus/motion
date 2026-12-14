@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>服务器状态</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%238eb539'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="board">
+      <!-- 开幕：两层灰幕扫过看板。同一会话只播一次；减少动态效果时跳过 -->
+      <div class="curtain" id="curtain" aria-hidden="true" hidden></div>
+      <script data-cfasync="false">
+        (() => {
+          const c = document.getElementById("curtain");
+          let seen = false;
+          try {
+            seen = sessionStorage.getItem("motion:opened") === "1";
+            sessionStorage.setItem("motion:opened", "1");
+          } catch {}
+          if (seen || matchMedia("(prefers-reduced-motion: reduce)").matches) return c.remove();
+          c.hidden = false;
+          const done = () => c.remove();
+          c.addEventListener("animationend", (e) => e.pseudoElement === "::before" && e.animationName === "curtain-out" && done());
+          setTimeout(done, 3000);
+        })();
+      </script>
+      <!-- 应用栏：页面最顶层。左侧站点名，右侧全局操作（接入探针、登录 / 账号）；身份确定前是一个占位块 -->
+      <header class="appbar">
+        <span class="appbar__title">服务器状态</span>
+        <div class="appbar__actions">
+          <i class="skel skel--action" id="actionsSkel" aria-hidden="true"></i>
+          <button class="btn" id="connectBtn" hidden>接入探针</button>
+          <a class="btn btn--ghost" id="loginBtn" hidden>管理员登录</a>
+          <span class="account" id="account" hidden>
+            <span class="account__email" id="accountEmail"></span>
+            <button class="account__logout" id="logoutBtn">退出</button>
+          </span>
+        </div>
+      </header>
+
+      <!-- 概况：在线数。总览到达前是占位块 -->
+      <section class="summary" aria-label="概况">
+        <div class="hero" id="hero" aria-live="polite" aria-busy="true">
+          <i class="skel skel--hero" id="heroSkel" aria-hidden="true"></i>
+          <span class="hero__value" id="heroValue" hidden></span>
+          <span class="hero__total" id="heroTotalText" hidden>/ <span id="heroTotal"></span> 台在线</span>
+        </div>
+      </section>
+
+      <p class="notice" id="notice" role="status" hidden></p>
+
+      <main class="board__main">
+        <!-- 总览：压力墙，全部服务器一览，不受下方筛选和搜索影响 -->
+        <section class="overview wall-wrap" id="overview" aria-label="过去 24 小时压力，每格 15 分钟" aria-busy="true">
+          <div class="wall__scroll" id="wallScroll">
+            <div class="wall" id="wall" role="list" aria-label="压力墙">
+              <div class="wall__row wall__row--head" aria-hidden="true"><span>服务器</span><span></span><span class="r">在线率</span></div>
+            </div>
+            <div class="wall__axis" id="wallAxis" aria-hidden="true"></div>
+          </div>
+          <div class="tooltip" id="wallTip" hidden></div>
+        </section>
+
+        <!-- 服务器列表：工具栏 + 内容（卡片 / 列表 / 空状态） -->
+        <section class="fleet" id="fleet" aria-label="服务器列表" aria-busy="true">
+          <nav class="toolbar" aria-label="筛选与视图">
+            <div class="filters" id="filters">
+              <button class="chip" data-filter="all" aria-pressed="true">全部<span class="chip__count" data-count="all"><i class="skel skel--count" aria-hidden="true"></i></span></button>
+              <button class="chip" data-filter="online" aria-pressed="false" style="--c: var(--ok)"><span class="chip__dot"></span>正常<span class="chip__count" data-count="online"><i class="skel skel--count" aria-hidden="true"></i></span></button>
+              <button class="chip" data-filter="warning" aria-pressed="false" style="--c: var(--warn)"><span class="chip__dot"></span>告警<span class="chip__count" data-count="warning"><i class="skel skel--count" aria-hidden="true"></i></span></button>
+              <button class="chip" data-filter="critical" aria-pressed="false" style="--c: var(--crit)"><span class="chip__dot"></span>严重<span class="chip__count" data-count="critical"><i class="skel skel--count" aria-hidden="true"></i></span></button>
+              <button class="chip" data-filter="offline" aria-pressed="false" style="--c: var(--off)"><span class="chip__dot"></span>离线<span class="chip__count" data-count="offline"><i class="skel skel--count" aria-hidden="true"></i></span></button>
+            </div>
+            <input class="search" id="search" type="search" placeholder="搜索名称、IP、标签" aria-label="搜索" />
+            <span class="toolbar__spacer"></span>
+            <div class="seg" role="group" aria-label="视图">
+              <button data-view="grid" aria-pressed="true">卡片</button>
+              <button data-view="table" aria-pressed="false">列表</button>
+            </div>
+          </nav>
+
+          <div class="fleet__body">
+            <!-- 切换筛选 / 视图时扫过内容区的灰幕（开幕的短版） -->
+            <div class="wipe" id="wipe" aria-hidden="true"></div>
+            <div class="grid" id="grid"></div>
+
+            <div class="table-wrap" id="tableView" hidden>
+              <table>
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>状态</th>
+                    <th class="r">CPU</th>
+                    <th class="r">内存</th>
+                    <th class="r">磁盘</th>
+                    <th class="r">GPU</th>
+                    <th class="r">负载</th>
+                    <th class="r">下行</th>
+                    <th class="r">上行</th>
+                    <th id="ipHead" hidden>IP</th>
+                    <th class="r">最后上报</th>
+                  </tr>
+                </thead>
+                <tbody id="tableBody"></tbody>
+              </table>
+            </div>
+
+            <div class="empty" id="empty" hidden>
+              <div class="dots" aria-hidden="true"><span style="--i: 0"></span><span style="--i: 1"></span><span style="--i: 2"></span></div>
+              <h2 id="emptyTitle">还没有探针上报</h2>
+              <p id="emptyText">在服务器上运行探针，几秒后这里就会出现它的卡片。</p>
+              <button class="btn" id="emptyConnect" hidden>查看接入方法</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <aside class="drawer" id="drawer" aria-hidden="true">
+      <div class="drawer__veil" data-close></div>
+      <div class="drawer__sweep"></div>
+      <div class="drawer__panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+        <header class="drawer__head" id="drawerHead">
+          <span class="beacon" id="drawerBeacon"><i></i></span>
+          <h2 id="drawerTitle">—</h2>
+          <span class="pill" id="drawerPill" hidden></span>
+          <button class="close" data-close aria-label="关闭">
+            <svg viewBox="0 0 14 14"><path d="M2 2l10 10M12 2L2 12" /></svg>
+          </button>
+        </header>
+
+        <!-- 详情：概要（标签、指标块）→ 趋势（折线图）→ 系统信息 → 底部操作 -->
+        <div class="drawer__body" id="detailView">
+          <section class="detail__summary" aria-label="当前状态">
+            <div class="tags" id="dTags"></div>
+            <div class="tiles" id="dTiles"></div>
+          </section>
+
+          <section class="detail__charts" aria-label="近期趋势">
+            <div class="chart" id="chartCpu">
+              <div class="chart__head"><span class="chart__title">CPU 使用率</span><span class="chart__now num"></span></div>
+              <div class="chart__plot" tabindex="0" aria-label="CPU 使用率折线图，左右方向键查看数值"></div>
+            </div>
+            <div class="chart" id="chartMem">
+              <div class="chart__head"><span class="chart__title">内存使用率</span><span class="chart__now num"></span></div>
+              <div class="chart__plot" tabindex="0" aria-label="内存使用率折线图，左右方向键查看数值"></div>
+            </div>
+            <div class="chart" id="chartGpu" hidden>
+              <div class="chart__head"><span class="chart__title">GPU 使用率</span><span class="chart__now num"></span></div>
+              <div class="chart__plot" tabindex="0" aria-label="GPU 使用率折线图，左右方向键查看数值"></div>
+            </div>
+            <div class="chart" id="chartNet">
+              <div class="chart__head">
+                <span class="chart__title">网络流量（每秒）</span>
+                <span class="legend">
+                  <span style="--k: var(--series-rx)">下行</span>
+                  <span style="--k: var(--series-tx)">上行</span>
+                </span>
+              </div>
+              <div class="chart__plot" tabindex="0" aria-label="网络流量折线图，左右方向键查看数值"></div>
+            </div>
+          </section>
+
+          <section class="detail__info" aria-labelledby="dInfoTitle">
+            <h3 class="section-title" id="dInfoTitle">系统信息</h3>
+            <dl class="info" id="dInfo"></dl>
+          </section>
+
+          <footer class="drawer__foot">
+            <span id="dFoot"></span>
+            <button class="btn btn--danger" id="dRemove" hidden>移除此服务器</button>
+          </footer>
+        </div>
+
+        <!-- 接入说明 -->
+        <div class="drawer__body" id="connectView" hidden>
+          <ol class="steps">
+            <li>
+              <h3>把探针放到服务器上</h3>
+              <p>探针 <code>motion-agent</code> 是单个二进制文件，没有运行时依赖。</p>
+              <div class="code"><pre id="cmdCopy"></pre><button data-copy="cmdCopy">复制</button></div>
+            </li>
+            <li>
+              <h3>启动探针</h3>
+              <p>令牌对应服务端的 <code>--agent-token</code>，服务端未设置时可以省略。名称默认取主机名。</p>
+              <div class="code"><pre id="cmdRun"></pre><button data-copy="cmdRun">复制</button></div>
+            </li>
+            <li>
+              <h3>或者直接调用上报接口</h3>
+              <p>任何语言都可以接入：先 <code>PUT</code> 注册一次，再按返回的 <code>config.report_interval_ms</code> 定时 <code>POST</code> 上报。完整字段见 <code>docs/api.md</code>。</p>
+              <div class="code"><pre id="cmdCurl"></pre><button data-copy="cmdCurl">复制</button></div>
+            </li>
+            <li>
+              <h3>状态判定</h3>
+              <p id="ruleText"></p>
+            </li>
+          </ol>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 加载骨架：只有占位方块，没有文字 -->
+    <template id="wallSkelTpl">
+      <div class="wall__row wall__row--skel" aria-hidden="true">
+        <span class="wall__name"><i class="skel skel--dot"></i><i class="skel skel--name"></i></span>
+        <i class="skel skel--cells"></i>
+        <span class="wall__up"><i class="skel skel--up"></i></span>
+      </div>
+    </template>
+    <template id="cardSkelTpl">
+      <div class="card card--skel" aria-hidden="true">
+        <div class="card__head">
+          <i class="skel skel--dot"></i>
+          <div class="card__id"><i class="skel skel--title"></i><i class="skel skel--meta"></i></div>
+          <i class="skel skel--pill"></i>
+        </div>
+        <div class="meters">
+          <div class="skel-meter"><i class="skel"></i><i class="skel"></i><i class="skel"></i></div>
+          <div class="skel-meter"><i class="skel"></i><i class="skel"></i><i class="skel"></i></div>
+          <div class="skel-meter"><i class="skel"></i><i class="skel"></i><i class="skel"></i></div>
+        </div>
+        <i class="skel skel--spark"></i>
+        <div class="card__foot"><i class="skel skel--net"></i><i class="skel skel--seen"></i></div>
+      </div>
+    </template>
+
+    <template id="cardTpl">
+      <article class="card" tabindex="0" role="button">
+        <header class="card__head">
+          <span class="beacon"><i></i></span>
+          <div class="card__id">
+            <h2 class="card__name"></h2>
+            <p class="card__meta"></p>
+          </div>
+          <span class="pill"></span>
+        </header>
+        <div class="meters">
+          <div class="meter" data-key="cpu"><span class="meter__label">CPU</span><span class="meter__track"><span class="meter__fill"></span></span><span class="meter__value num"></span></div>
+          <div class="meter" data-key="mem"><span class="meter__label">内存</span><span class="meter__track"><span class="meter__fill"></span></span><span class="meter__value num"></span></div>
+          <div class="meter" data-key="disk"><span class="meter__label">磁盘</span><span class="meter__track"><span class="meter__fill"></span></span><span class="meter__value num"></span></div>
+          <div class="meter" data-key="gpu" hidden><span class="meter__label">GPU</span><span class="meter__track"><span class="meter__fill"></span></span><span class="meter__value num"></span></div>
+        </div>
+        <div class="spark">
+          <div class="spark__label"><span class="spark__title">CPU 近 2 分钟</span><span class="spark__load num"></span></div>
+          <svg preserveAspectRatio="none" aria-hidden="true"></svg>
+        </div>
+        <footer class="card__foot">
+          <span class="card__net num"></span>
+          <span class="card__seen num"></span>
+        </footer>
+      </article>
+    </template>
+
+    <script data-cfasync="false">
+      // 加载骨架：在 JS 模块下载完之前就铺好，数据到达时由 views/ 原地替换
+      (() => {
+        const fill = (id, tpl, n) => {
+          const t = document.getElementById(tpl).content.firstElementChild;
+          for (let i = 0; i < n; i++) document.getElementById(id).append(t.cloneNode(true));
+        };
+        fill("wall", "wallSkelTpl", 3);
+        fill("grid", "cardSkelTpl", 4);
+      })();
+    </script>
+
+    <!-- 预加载全部模块，避免按 import 链逐个请求 -->
+    <link rel="modulepreload" href="/js/util.js" />
+    <link rel="modulepreload" href="/js/state.js" />
+    <link rel="modulepreload" href="/js/api.js" />
+    <link rel="modulepreload" href="/js/charts.js" />
+    <link rel="modulepreload" href="/js/views/topbar.js" />
+    <link rel="modulepreload" href="/js/views/wall.js" />
+    <link rel="modulepreload" href="/js/views/fleet.js" />
+    <link rel="modulepreload" href="/js/views/cards.js" />
+    <link rel="modulepreload" href="/js/views/table.js" />
+    <link rel="modulepreload" href="/js/views/drawer.js" />
+    <link rel="modulepreload" href="/js/views/detail.js" />
+    <link rel="modulepreload" href="/js/views/connect.js" />
+    <script type="module" src="/js/main.js" data-cfasync="false"></script>
+  </body>
+</html>

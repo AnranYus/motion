@@ -1,0 +1,24 @@
+[Unit]
+Description=motion monitoring agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/motion/agent.env
+ExecStart=/usr/local/bin/motion-agent --id-file /var/lib/motion-agent/id
+# 采集只需读取 /proc 与 /sys，非特权用户即可；agent id 保存在 /var/lib/motion-agent。
+DynamicUser=yes
+StateDirectory=motion-agent
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# 低优先级：监控软件不应与业务进程争抢 CPU 与 I/O。
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

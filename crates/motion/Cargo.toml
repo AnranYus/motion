@@ -1,0 +1,10 @@
+[package]
+name = "motion"
+description = "Cross-platform, low-overhead system resource monitor core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
