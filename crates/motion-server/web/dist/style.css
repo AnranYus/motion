@@ -133,11 +133,10 @@ button {
  * 浅灰 #ccc 先从左扫入，深灰 #666 晚一拍跟上，再依次向右扫出，揭开看板。
  * 时长按原版 0.7 倍压缩，总长约 1.7s；不拦截点击。
  */
-.curtain {
+.curtain,
+.wipe {
   position: absolute;
   inset: 0;
-  z-index: 5;
-  border-radius: inherit;
   overflow: hidden;
   pointer-events: none;
 
@@ -146,16 +145,29 @@ button {
     content: "";
     position: absolute;
     inset: 0;
+  }
+  &::before {
+    background-color: #ccc;
+  }
+  &::after {
+    background-color: #666;
+  }
+}
+
+.curtain {
+  z-index: 5;
+  border-radius: inherit;
+
+  &::before,
+  &::after {
     animation:
       curtain-in 0.7s var(--ease-snap) both,
       curtain-out 0.7s var(--ease-snap) forwards;
   }
   &::before {
-    background-color: #ccc;
     animation-delay: 0s, 0.98s;
   }
   &::after {
-    background-color: #666;
     animation-delay: 0.14s, 0.84s;
   }
 }
@@ -170,25 +182,12 @@ button {
 }
 
 .wipe {
-  position: absolute;
-  inset: 0;
   z-index: 4;
   border-radius: var(--r-panel);
-  overflow: hidden;
-  pointer-events: none;
 
   &::before,
   &::after {
-    content: "";
-    position: absolute;
-    inset: 0;
     transform: translateX(-101%);
-  }
-  &::before {
-    background-color: #ccc;
-  }
-  &::after {
-    background-color: #666;
   }
 
   &.is-on::before,
@@ -450,11 +449,10 @@ button {
     background-color: var(--panel);
     color: var(--ink);
   }
-  /* 登录按钮是跳转链接 */
+  /* 登录按钮是跳转链接；不覆盖 color，保留主按钮白字与变体配色 */
   &:is(a) {
     display: inline-flex;
     align-items: center;
-    color: inherit;
     text-decoration: none;
     cursor: pointer;
   }
@@ -576,7 +574,7 @@ button {
 .tag {
   padding: 0 8px;
   border-radius: var(--r-pill);
-  background-color: var(--surface);
+  background-color: var(--panel);
   color: var(--ink-2);
   font-size: 11px;
   line-height: 20px;
@@ -773,9 +771,10 @@ button {
   .tooltip {
     min-width: 0;
   }
-  .r {
-    text-align: right;
-  }
+}
+
+.r {
+  text-align: right;
 }
 
 .wall__scroll {
@@ -885,16 +884,12 @@ button {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background-color: var(--ok);
-
-  [data-status="warning"] & { background-color: var(--warn); }
-  [data-status="critical"] & { background-color: var(--crit); }
-  [data-status="offline"] & { background-color: var(--off); }
+  background-color: var(--c, var(--ok));
 }
 
 .wall__cells {
   display: grid;
-  grid-template-columns: repeat(96, 1fr);
+  grid-template-columns: repeat(var(--wall-buckets, 96), 1fr);
   gap: 2px;
 
   i {
@@ -938,7 +933,7 @@ button {
   padding: 6px 8px;
 }
 
-table {
+.table-wrap table {
   width: 100%;
   border-collapse: collapse;
   font-variant-numeric: tabular-nums;
@@ -954,10 +949,6 @@ table {
   td {
     padding: 12px 12px;
     border-top: solid 1px var(--line);
-  }
-  th.r,
-  td.r {
-    text-align: right;
   }
   tbody tr {
     cursor: pointer;
@@ -987,8 +978,14 @@ table {
     --c: var(--crit);
     font-weight: 900;
   }
-  tr[data-status="offline"] td:not(:nth-child(-n + 2)) {
-    color: var(--ink-mute);
+  tr[data-status="offline"] {
+    td:not(:nth-child(-n + 2)) {
+      color: var(--ink-mute);
+      font-weight: 400;
+    }
+    td[data-level]::before {
+      background-color: var(--off);
+    }
   }
 }
 
@@ -1064,6 +1061,14 @@ table {
   width: min(600px, calc(100vw - 24px));
   border-radius: 30px;
   transform: translateX(calc(100% + 24px));
+
+  @media (max-width: 640px) {
+    top: 8px;
+    right: 8px;
+    bottom: 8px;
+    width: calc(100vw - 16px);
+    border-radius: 24px;
+  }
 }
 
 .drawer__sweep {
@@ -1086,14 +1091,6 @@ table {
   [data-open] > & {
     transition-delay: 0.12s;
     transform: translateX(0);
-  }
-
-  @media (max-width: 640px) {
-    top: 8px;
-    right: 8px;
-    bottom: 8px;
-    width: calc(100vw - 16px);
-    border-radius: 24px;
   }
 }
 
@@ -1397,6 +1394,18 @@ table {
 }
 
 /* 接入说明 */
+.connect__token {
+  display: grid;
+  gap: 8px;
+
+  .section-title {
+    margin-bottom: 0;
+  }
+  p {
+    color: var(--ink-2);
+  }
+}
+
 .steps {
   display: grid;
   gap: 18px;
@@ -1432,11 +1441,6 @@ table {
   }
   p {
     color: var(--ink-2);
-  }
-  ul,
-  ol {
-    padding: 0;
-    margin: 0;
   }
 }
 
@@ -1483,6 +1487,12 @@ code {
  * 方块写在 index.html 里，JS 模块下载完之前就可见，数据到达后由 views/ 原地替换。
  * 方块缓慢明暗呼吸，减少动态效果时静止。
  */
+.skel,
+.wall__cells.is-loading,
+.chart__plot[data-skel] {
+  animation: skel 1.6s ease-in-out infinite;
+}
+
 .skel {
   display: block;
   flex: none;
@@ -1491,7 +1501,6 @@ code {
   border-radius: 6px;
   /* 默认放在面板（#f1f1f1）上；放在白色容器上的用 --skel-bg 换成面板色 */
   background-color: var(--skel-bg, #e2e2e2);
-  animation: skel 1.6s ease-in-out infinite;
 }
 
 /* 应用栏：操作按钮大小的胶囊 */
@@ -1556,7 +1565,6 @@ code {
 .wall__cells.is-loading {
   border-radius: 4px;
   background-color: #e2e2e2;
-  animation: skel 1.6s ease-in-out infinite;
 
   i {
     visibility: hidden;
@@ -1650,7 +1658,6 @@ tr.row--skel {
 .chart__plot[data-skel] {
   border-radius: var(--r-small);
   background-color: var(--panel);
-  animation: skel 1.6s ease-in-out infinite;
 
   svg {
     visibility: hidden;

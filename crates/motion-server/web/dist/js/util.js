@@ -30,6 +30,74 @@ export function replay(node, cls) {
   node.classList.add(cls);
 }
 
+// 统一的点击与键盘（Enter / Space）激活事件
+export function onActivate(node, fn) {
+  node.addEventListener("click", fn);
+  node.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      fn();
+    }
+  });
+}
+
+// 按 liveIds 裁剪节点缓存（用于隐藏视图或空状态防内存泄漏）
+export function pruneCache(cache, liveIds) {
+  for (const [id, node] of cache) {
+    if (!liveIds.has(id)) {
+      node.remove();
+      cache.delete(id);
+    }
+  }
+}
+
+// 按 id 复用 DOM 列表节点：仅在成员或顺序变化时调用 replaceChildren，保留焦点与入场动画状态
+export function reconcile(container, cache, items, { create, update, prefix = [], liveIds = null }) {
+  const active = new Set(items.map((x) => x.id));
+  for (const [id, node] of cache) {
+    if (liveIds && !liveIds.has(id)) {
+      node.remove();
+      cache.delete(id);
+    } else if (!active.has(id)) {
+      node.remove();
+    }
+  }
+  const desired = items.map((item) => {
+    let node = cache.get(item.id);
+    if (!node) cache.set(item.id, (node = create(item.id)));
+    update(node, item);
+    return node;
+  });
+  const target = prefix.length ? [...prefix, ...desired] : desired;
+  const current = [...container.children];
+  if (current.length !== target.length || current.some((c, i) => c !== target[i])) {
+    container.replaceChildren(...target);
+  }
+  return desired;
+}
+
+// 公共浮层提示（折线图十字准线 & 压力墙悬停共用），靠右自动翻转避免溢出
+export function showTooltip(tip, { title, rows, x, y = null, containerWidth, offset = 12, flipRatio = 0.6 }) {
+  tip.replaceChildren(
+    el("div", { class: "tooltip__time", textContent: title }),
+    ...rows.map((r) =>
+      el(
+        "div",
+        { class: "tooltip__row" },
+        r.color ? el("i", { style: `--k: ${r.color}` }) : null,
+        el("b", { textContent: r.value }),
+        r.label ? el("span", { textContent: r.label }) : null,
+      ),
+    ),
+  );
+  tip.hidden = false;
+  tip.style.left = `${x}px`;
+  if (y != null) tip.style.top = `${y}px`;
+  const tw = tip.offsetWidth || 0;
+  const flip = tw > 0 ? x + tw + offset > containerWidth : x > containerWidth * flipRatio;
+  tip.style.setProperty("--tx", flip ? `calc(-100% - ${offset}px)` : `${offset}px`);
+}
+
 // ---------- 本地偏好（仅便利用途，读写失败也能正常工作） ----------
 export function load(k) {
   try {
@@ -62,6 +130,7 @@ export const fmtRate = (b) => (b == null ? "—" : `${fmtBytes(b)}/s`);
 
 export function fmtDuration(sec) {
   if (sec == null) return "—";
+  sec = Math.max(0, sec);
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);

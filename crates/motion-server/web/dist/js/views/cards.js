@@ -1,12 +1,17 @@
-// 卡片视图。卡片节点按主机复用，只在顺序变化时移动，避免重播入场动画。
+// 卡片视图。卡片节点按主机复用，先挂载 DOM 再批量绘制迷你图以避免 clientWidth === 0 与重排抖动。
 
-import { $, $$, el, fmtPct, fmtNum, fmtRate } from "../util.js";
+import { $, $$, el, fmtPct, fmtNum, fmtRate, onActivate, reconcile, pruneCache } from "../util.js";
 import { state, STATUS_TEXT, levelOf, seenText } from "../state.js";
 import { drawSpark, sparkSeries } from "../charts.js";
 import { openDetail } from "./detail.js";
 
 const SKELETON_CARDS = 4;
 const cards = new Map(); // 主机 id → 卡片
+const sparkStamp = new WeakMap(); // svg → { cpu, gpu, w, interval }
+
+export function pruneCards() {
+  pruneCache(cards, state.byId);
+}
 
 export function renderGrid(list) {
   const grid = $("#grid");
@@ -18,21 +23,18 @@ export function renderGrid(list) {
     }
     return;
   }
-  const ids = new Set(list.map((s) => s.id));
-  for (const [id, card] of cards) {
-    if (!state.byId.has(id)) {
-      card.remove();
-      cards.delete(id);
-    } else if (!ids.has(id)) card.remove();
-  }
-  const desired = list.map((s) => {
-    let card = cards.get(s.id);
-    if (!card) cards.set(s.id, (card = createCard(s.id)));
-    updateCard(card, s);
-    return card;
+  // 第一遍：挂载并更新文本/进度条（不读 clientWidth，避免交替读写触发重排）
+  reconcile(grid, cards, list, {
+    create: createCard,
+    update: updateCard,
+    liveIds: state.byId,
   });
-  const current = [...grid.children];
-  if (current.length !== desired.length || current.some((c, i) => c !== desired[i])) grid.replaceChildren(...desired);
+  // 第二遍：节点已在文档中，批量读取真实宽度并仅重绘数据或尺寸变化的迷你图
+  const intervalMs = state.interval;
+  for (const s of list) {
+    const card = cards.get(s.id);
+    if (card) drawCardSpark(card, s, intervalMs, false);
+  }
 }
 
 const template = () => $("#cardTpl").content.firstElementChild.cloneNode(true);
@@ -43,13 +45,7 @@ function createCard(id) {
   card.addEventListener("animationend", (e) => {
     if (e.target === card) card.dataset.entered = "";
   });
-  card.addEventListener("click", () => openDetail(id));
-  card.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      openDetail(id);
-    }
-  });
+  onActivate(card, () => openDetail(id));
   return card;
 }
 
@@ -82,15 +78,24 @@ function updateCard(card, s) {
         : ["CPU 近 2 分钟"]),
     );
   }
-  drawSpark($(".spark svg", card), sparkSeries(s));
 
   $(".card__net", card).textContent = `↓ ${fmtRate(p.rx)}  ↑ ${fmtRate(p.tx)}`;
   $(".card__seen", card).textContent = seenText(s);
 }
 
-// “x 秒前”每秒刷新
+function drawCardSpark(card, s, intervalMs, force) {
+  const node = $(".spark svg", card);
+  const w = node.clientWidth || 0;
+  const prev = sparkStamp.get(node);
+  if (!force && prev && prev.cpu === s.spark && prev.gpu === s.sparkGpu && prev.w === w && prev.interval === intervalMs) return;
+  sparkStamp.set(node, { cpu: s.spark, gpu: s.sparkGpu, w, interval: intervalMs });
+  drawSpark(node, sparkSeries(s), { intervalMs });
+}
+
+// “x 秒前”每秒刷新（仅更新已挂载的卡片）
 export function tickCards() {
   for (const [id, card] of cards) {
+    if (!card.isConnected) continue;
     const s = state.byId.get(id);
     if (s) $(".card__seen", card).textContent = seenText(s);
   }
@@ -98,8 +103,10 @@ export function tickCards() {
 
 // 迷你图按像素绘制，尺寸变化后重画
 export function redrawSparks() {
+  const intervalMs = state.interval;
   for (const [id, card] of cards) {
+    if (!card.isConnected) continue;
     const s = state.byId.get(id);
-    if (s) drawSpark($(".spark svg", card), sparkSeries(s));
+    if (s) drawCardSpark(card, s, intervalMs, true);
   }
 }

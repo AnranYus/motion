@@ -25,18 +25,18 @@ export const state = {
   admin: false,
   email: null,
   loginAvailable: false,
+  agentToken: null,
 
   // 由 raw + wall 派生，见 rebuild()
   servers: [],
   byId: new Map(),
+  counts: { all: 0, online: 0, warning: 0, critical: 0, offline: 0 },
 
   // 界面状态
   filter: "all",
   query: "",
   view: load("view") === "table" ? "table" : "grid",
-  drawer: null, // null | "connect" | 主机 id
-  detail: null, // 抽屉里展示的主机（摘要 + 明细 + 历史）
-  extras: {}, // 详情里来自 /agents/{id} 的附加信息
+  drawer: null, // null | { kind: "connect" } | { kind: "detail", id }
 };
 
 export const now = () => Date.now() + state.skew;
@@ -89,6 +89,7 @@ export function applySession(s) {
   state.admin = !!s?.admin;
   state.email = s?.email ?? null;
   state.loginAvailable = !!s?.login_available;
+  state.agentToken = s?.agent_token ?? null;
   state.ready.session = true;
 }
 
@@ -147,16 +148,13 @@ function normalize(a) {
   };
 }
 
-// 每次渲染前由 raw + wall 重建派生列表
+// 每次渲染前由 raw + wall 重建派生列表与统计计数
 export function rebuild() {
   state.servers = [...state.raw.values()].map(normalize).sort((a, b) => collator.compare(a.name, b.name));
   state.byId = new Map(state.servers.map((s) => [s.id, s]));
-}
-
-export function counts() {
   const c = { all: state.servers.length, online: 0, warning: 0, critical: 0, offline: 0 };
   for (const s of state.servers) c[s.status]++;
-  return c;
+  state.counts = c;
 }
 
 export function visibleServers() {
@@ -164,7 +162,7 @@ export function visibleServers() {
   return state.servers.filter((s) => {
     if (state.filter !== "all" && s.status !== state.filter) return false;
     if (!q) return true;
-    return [s.name, s.id, s.ip, s.os, ...s.tags, ...s.gpus.map((g) => g.name)].some((f) => f?.toLowerCase().includes(q));
+    return [s.name, s.hostname, s.id, s.ip, s.os, ...s.tags, ...s.gpus.map((g) => g.name)].some((f) => f?.toLowerCase().includes(q));
   });
 }
 

@@ -27,10 +27,11 @@ export async function removeAgent(id) {
 }
 
 // 实时推送。EventSource 断线后会自动重连，重连时服务端会先推一次完整快照。
-export function openStream({ snapshot, agent, removed }) {
+export function openStream({ snapshot, agent, removed, error }) {
   const es = new EventSource(`${API}/stream`);
   es.addEventListener("snapshot", (e) => snapshot(JSON.parse(e.data)));
   es.addEventListener("agent", (e) => agent(JSON.parse(e.data)));
   es.addEventListener("removed", (e) => removed(JSON.parse(e.data).id));
+  if (error) es.addEventListener("error", error);
   return es;
 }

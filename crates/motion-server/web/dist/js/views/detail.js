@@ -9,6 +9,25 @@ import { fetchAgent, fetchMetrics, removeAgent } from "../api.js";
 import { lineChart } from "../charts.js";
 import { openDrawer, closeDrawer } from "./drawer.js";
 
+// 详情视图私有状态：避免破坏 state.js 单向数据流，同时用 openSeq 隔离开关竞态
+let detail = null;
+let extras = {};
+let openSeq = 0;
+let extrasBusySeq = 0;
+let lastRenderedRaw = null;
+let lastRenderedExtras = null;
+let lastRenderedAdmin = null;
+
+function resetDetail() {
+  openSeq++;
+  detail = null;
+  extras = {};
+  extrasBusySeq = 0;
+  lastRenderedRaw = null;
+  lastRenderedExtras = null;
+  lastRenderedAdmin = null;
+}
+
 // /agents/{id} 的系统信息、每块 GPU 与硬盘明细
 function extrasOf(d) {
   const sys = d.system ?? {};
@@ -44,65 +63,84 @@ function historyOf(m, memTotal) {
 export async function openDetail(id) {
   const s = state.byId.get(id);
   if (!s) return;
-  state.extras = {};
-  state.detail = { ...s, history: [], loading: true };
-  openDrawer(id);
+  const seq = ++openSeq;
+  extras = {};
+  extrasBusySeq = 0;
+  detail = { ...s, history: [], loading: true };
+  openDrawer({ kind: "detail", id }, { onClose: resetDetail });
   renderDetail();
   try {
     const [d, m] = await Promise.all([fetchAgent(id), fetchMetrics(id, now() - HISTORY_LIMIT * state.interval, HISTORY_LIMIT)]);
-    if (state.drawer !== id) return;
-    state.extras = extrasOf(d);
-    const history = historyOf(m, state.extras.memTotal);
+    if (seq !== openSeq) return;
+    extras = extrasOf(d);
+    const history = historyOf(m, extras.memTotal);
     // 历史查询与推送之间可能已经到了更新的点
     const cur = state.byId.get(id)?.latest;
     if (cur && (!history.length || cur.ts > history.at(-1).ts)) history.push(cur);
-    state.detail = { ...(state.byId.get(id) ?? s), ...state.extras, history, loading: false };
+    detail = { ...(state.byId.get(id) ?? s), ...extras, history, loading: false };
   } catch {
     // 拿不到历史时保留摘要，后续推送会继续补点
-    if (state.drawer !== id) return;
-    state.detail = { ...state.detail, loading: false };
+    if (seq !== openSeq) return;
+    detail = { ...detail, loading: false };
   }
   renderDetail();
 }
 
 // 抽屉打开期间，每次该主机上报后刷新一次明细（GPU 温度、每块硬盘用量）
-let extrasBusy = false;
 export async function refreshExtras(id) {
-  if (extrasBusy || state.detail?.loading) return;
-  extrasBusy = true;
+  const seq = openSeq;
+  if (state.drawer?.kind !== "detail" || state.drawer.id !== id || detail?.loading || extrasBusySeq === seq) return;
+  extrasBusySeq = seq;
   try {
     const d = await fetchAgent(id);
-    if (state.drawer === id) {
-      state.extras = extrasOf(d);
+    if (seq === openSeq) {
+      extras = extrasOf(d);
       scheduleRender();
     }
   } catch {
   } finally {
-    extrasBusy = false;
+    if (extrasBusySeq === seq) extrasBusySeq = 0;
   }
 }
 
-// 每次渲染时把最新上报并入抽屉
+// 每次渲染时仅当当前查看主机的数据或权限变化时才重绘，避免其他主机上报打断文本选中
 export function syncDetail() {
-  const id = state.drawer;
-  if (!id || id === "connect" || !state.detail) return;
+  if (state.drawer?.kind !== "detail" || !detail) return;
+  const id = state.drawer.id;
   const s = state.byId.get(id);
   if (!s) return closeDrawer();
-  const h = state.detail.history;
-  if (!state.detail.loading && s.latest && (!h.length || s.latest.ts > h.at(-1).ts)) {
+  const raw = state.raw.get(id);
+  if (raw === lastRenderedRaw && extras === lastRenderedExtras && state.admin === lastRenderedAdmin) return;
+  const h = detail.history;
+  if (!detail.loading && s.latest && (!h.length || s.latest.ts > h.at(-1).ts)) {
     h.push(s.latest);
     if (h.length > HISTORY_LIMIT) h.splice(0, h.length - HISTORY_LIMIT);
   }
-  state.detail = { ...s, ...state.extras, history: h, loading: state.detail.loading };
+  detail = { ...s, ...extras, history: h, loading: detail.loading };
   renderDetail();
+}
+
+export function resizeDetail() {
+  if (detail) renderDetail();
+}
+
+export function tickDetail() {
+  if (!detail) return;
+  const s = detail;
+  $("#dFoot").textContent =
+    s.status === "offline"
+      ? `最后上报于 ${fmtDate(s.lastSeen)}（${fmtAgo(s.lastSeen)}）`
+      : s.loading
+        ? `最后上报 ${fmtAgo(s.lastSeen)}`
+        : `最后上报 ${fmtAgo(s.lastSeen)} · 保留最近 ${s.history.length} 个采样点`;
 }
 
 // 显卡指标块的副标题
 function gpuSub(s) {
-  const now = s.gpuNow ?? [];
-  const used = now.reduce((a, g) => a + (g.memUsed ?? 0), 0);
+  const cur = s.gpuNow ?? [];
+  const used = cur.reduce((a, g) => a + (g.memUsed ?? 0), 0);
   const total = (s.gpus ?? []).reduce((a, g) => a + (g.memTotal ?? 0), 0);
-  if (total && now.some((g) => g.memUsed != null)) return `显存 ${fmtBytes(used, 0)} / ${fmtBytes(total, 0)}`;
+  if (total && cur.some((g) => g.memUsed != null)) return `显存 ${fmtBytes(used, 0)} / ${fmtBytes(total, 0)}`;
   return s.gpus?.length > 1 ? `${s.gpus.length} 块` : "—";
 }
 
@@ -148,8 +186,12 @@ function diskInfo(s) {
 }
 
 export function renderDetail() {
-  const s = state.detail;
+  const s = detail;
   if (!s) return;
+  lastRenderedRaw = state.raw.get(s.id) ?? null;
+  lastRenderedExtras = extras;
+  lastRenderedAdmin = state.admin;
+
   const p = s.latest ?? {};
   const loading = !!s.loading;
   $("#detailView").setAttribute("aria-busy", String(loading));
@@ -159,30 +201,29 @@ export function renderDetail() {
   $("#drawerPill").textContent = STATUS_TEXT[s.status];
 
   // 标签
-  $("#dTags").replaceChildren(...(s.tags ?? []).map((t) => el("span", { class: "tag", textContent: t, style: "background: var(--panel)" })));
+  $("#dTags").replaceChildren(...(s.tags ?? []).map((t) => el("span", { class: "tag", textContent: t })));
   $("#dTags").hidden = !s.tags?.length;
 
-  // 指标块
+  // 指标块：data-level-text 放在 .tile__label 上，供 .tile__label::after 的 attr() 读取
   const tile = (label, value, unit, sub, level = "ok") =>
     el(
       "div",
-      { class: "tile", "data-level": level, "data-level-text": LEVEL_TEXT[level] ?? "" },
-      el("span", { class: "tile__label", textContent: label }),
+      { class: "tile", "data-level": level },
+      el("span", { class: "tile__label", "data-level-text": LEVEL_TEXT[level] ?? "", textContent: label }),
       el("span", { class: "tile__value" }, value, unit ? el("small", { textContent: unit }) : null),
       // sub 为 null 表示依赖的明细还没到
       sub == null
         ? el("span", { class: "tile__sub" }, el("i", { class: "skel skel--sub", "aria-hidden": "true" }))
         : el("span", { class: "tile__sub num", textContent: sub }),
     );
-  const num1 = (v) => (v == null ? "—" : v.toFixed(1));
   const hasGpu = s.gpus?.length > 0;
   $("#dTiles").replaceChildren(
     ...[
-    tile("CPU", num1(p.cpu), p.cpu != null ? "%" : "", s.cores ? `${s.cores} 核` : loading ? null : "—", levelOf("cpu", p.cpu)),
-    tile("内存", num1(p.mem), p.mem != null ? "%" : "", `${fmtBytes(p.memUsed)} / ${fmtBytes(p.memTotal ?? s.memTotal)}`, levelOf("mem", p.mem)),
-    tile("磁盘", num1(p.disk), p.disk != null ? "%" : "", diskSub(s, p), levelOf("disk", p.disk)),
-    tile("负载", fmtNum(p.load1), "", p.load5 != null ? `5m ${fmtNum(p.load5)} · 15m ${fmtNum(p.load15)}` : "1 分钟平均"),
-    hasGpu ? tile("GPU", num1(p.gpu), p.gpu != null ? "%" : "", loading ? null : gpuSub(s)) : null,
+      tile("CPU", fmtNum(p.cpu, 1), p.cpu != null ? "%" : "", s.cores ? `${s.cores} 核` : loading ? null : "—", levelOf("cpu", p.cpu)),
+      tile("内存", fmtNum(p.mem, 1), p.mem != null ? "%" : "", `${fmtBytes(p.memUsed)} / ${fmtBytes(p.memTotal ?? s.memTotal)}`, levelOf("mem", p.mem)),
+      tile("磁盘", fmtNum(p.disk, 1), p.disk != null ? "%" : "", diskSub(s, p), levelOf("disk", p.disk)),
+      tile("负载", fmtNum(p.load1), "", p.load5 != null ? `5m ${fmtNum(p.load5)} · 15m ${fmtNum(p.load15)}` : "1 分钟平均"),
+      hasGpu ? tile("GPU", fmtNum(p.gpu, 1), p.gpu != null ? "%" : "", loading ? null : gpuSub(s)) : null,
     ].filter(Boolean),
   );
 
@@ -190,11 +231,13 @@ export function renderDetail() {
   const h = s.history;
   const times = h.map((x) => x.ts);
   const pctFmt = (v) => fmtPct(v, 1);
+  const gapMs = state.offlineAfter;
   for (const c of ["#chartCpu", "#chartMem", "#chartNet", "#chartGpu"]) $(`${c} .chart__plot`).toggleAttribute("data-skel", loading);
-  lineChart($("#chartCpu"), { times, max: 100, fmt: pctFmt, tick: (v) => `${v}%`, area: true, loading, series: [{ name: "CPU", color: "var(--series-mono)", values: h.map((x) => x.cpu) }] });
-  lineChart($("#chartMem"), { times, max: 100, fmt: pctFmt, tick: (v) => `${v}%`, area: true, loading, series: [{ name: "内存", color: "var(--series-mono)", values: h.map((x) => x.mem) }] });
+  lineChart($("#chartCpu"), { times, gapMs, max: 100, fmt: pctFmt, tick: (v) => `${v}%`, area: true, loading, series: [{ name: "CPU", color: "var(--series-mono)", values: h.map((x) => x.cpu) }] });
+  lineChart($("#chartMem"), { times, gapMs, max: 100, fmt: pctFmt, tick: (v) => `${v}%`, area: true, loading, series: [{ name: "内存", color: "var(--series-mono)", values: h.map((x) => x.mem) }] });
   lineChart($("#chartNet"), {
     times,
+    gapMs,
     fmt: fmtRate,
     tick: (v) => fmtBytes(v, 0),
     endLabels: true,
@@ -206,7 +249,7 @@ export function renderDetail() {
   });
   $("#chartGpu").hidden = !hasGpu;
   if (hasGpu) {
-    lineChart($("#chartGpu"), { times, max: 100, fmt: pctFmt, tick: (v) => `${v}%`, area: true, loading, series: [{ name: "GPU", color: "var(--series-mono)", values: h.map((x) => x.gpu) }] });
+    lineChart($("#chartGpu"), { times, gapMs, max: 100, fmt: pctFmt, tick: (v) => `${v}%`, area: true, loading, series: [{ name: "GPU", color: "var(--series-mono)", values: h.map((x) => x.gpu) }] });
     $("#chartGpu .chart__title").textContent = s.gpus.length > 1 ? `GPU 使用率（${s.gpus.length} 块平均）` : "GPU 使用率";
     const temp = gpuTemp(s);
     $("#chartGpu .chart__now").textContent = [`当前 ${fmtPct(p.gpu, 1)}`, temp != null ? `${temp}°C` : null].filter(Boolean).join(" · ");
@@ -240,21 +283,23 @@ export function renderDetail() {
     ),
   );
 
-  $("#dFoot").textContent =
-    s.status === "offline"
-      ? `最后上报于 ${fmtDate(s.lastSeen)}（${fmtAgo(s.lastSeen)}）`
-      : loading
-        ? `最后上报 ${fmtAgo(s.lastSeen)}`
-        : `最后上报 ${fmtAgo(s.lastSeen)} · 保留最近 ${h.length} 个采样点`;
+  tickDetail();
   $("#dRemove").hidden = !state.admin || s.status !== "offline";
 }
 
 export function bindDetail() {
-  $("#dRemove").addEventListener("click", async () => {
-    const id = state.drawer;
-    if (!id || !confirm(`确定移除 ${state.detail?.name ?? id}？它的历史数据会一并删除；探针再次上报时会重新出现。`)) return;
-    const err = await removeAgent(id);
-    if (err) alert(err);
-    else closeDrawer();
+  const btn = $("#dRemove");
+  btn.addEventListener("click", async () => {
+    if (btn.disabled || state.drawer?.kind !== "detail") return;
+    const id = state.drawer.id;
+    if (!confirm(`确定移除 ${detail?.name ?? id}？它的历史数据会一并删除；探针再次上报时会重新出现。`)) return;
+    btn.disabled = true;
+    try {
+      const err = await removeAgent(id);
+      if (err) alert(err);
+      else if (state.drawer?.kind === "detail" && state.drawer.id === id) closeDrawer();
+    } finally {
+      btn.disabled = false;
+    }
   });
 }
