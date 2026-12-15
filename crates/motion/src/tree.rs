@@ -14,32 +14,57 @@ pub struct ProcessTree {
     children: Vec<u32>,
     roots: Vec<u32>,
     cursor: Vec<u32>,
+    mark: Vec<u32>,
 }
 
 impl ProcessTree {
     /// `procs` 必须按 pid 升序。复杂度 O(n log n)。
     pub fn rebuild(&mut self, procs: &[ProcessSample]) {
+        debug_assert!(procs.is_sorted_by_key(|p| p.pid));
         let n = procs.len();
         self.parent.clear();
         self.roots.clear();
         self.offsets.clear();
         self.offsets.resize(n + 1, 0);
 
-        for (i, p) in procs.iter().enumerate() {
+        for p in procs {
             let parent = if p.ppid == p.pid {
                 None
             } else {
                 procs.binary_search_by_key(&p.ppid, |q| q.pid).ok()
             };
-            match parent {
-                Some(j) => {
-                    self.parent.push(j as u32);
-                    self.offsets[j + 1] += 1;
+            self.parent.push(parent.map_or(NONE, |j| j as u32));
+        }
+
+        // 断开非原子 /proc 扫描或 PID 复用可能产生的环（长度 >= 2），避免环及子树在遍历中消失。
+        self.mark.clear();
+        self.mark.resize(n, 0);
+        for start in 0..n {
+            if self.mark[start] != 0 {
+                continue;
+            }
+            let tag = start as u32 + 1;
+            let mut cur = start;
+            while cur != NONE as usize && self.mark[cur] == 0 {
+                self.mark[cur] = tag;
+                let p = self.parent[cur];
+                if p == NONE {
+                    break;
                 }
-                None => {
-                    self.parent.push(NONE);
-                    self.roots.push(i as u32);
+                if self.mark[p as usize] == tag {
+                    // 发现环：将当前边断开，使 cur 成为该分量的根。
+                    self.parent[cur] = NONE;
+                    break;
                 }
+                cur = p as usize;
+            }
+        }
+
+        for (i, &p) in self.parent.iter().enumerate() {
+            if p == NONE {
+                self.roots.push(i as u32);
+            } else {
+                self.offsets[p as usize + 1] += 1;
             }
         }
         for i in 0..n {
@@ -142,5 +167,15 @@ mod tests {
             order,
             [(0, 1), (1, 10), (2, 12), (1, 11), (0, 2), (1, 20), (0, 99)]
         );
+    }
+
+    #[test]
+    fn breaks_cycles_without_dropping_nodes() {
+        let procs = [p(10, 20), p(20, 10), p(30, 20)];
+        let mut t = ProcessTree::default();
+        t.rebuild(&procs);
+        let visited: Vec<u32> = t.depth_first().map(|(_, i)| procs[i].pid).collect();
+        assert_eq!(visited.len(), 3);
+        assert!(visited.contains(&10) && visited.contains(&20) && visited.contains(&30));
     }
 }

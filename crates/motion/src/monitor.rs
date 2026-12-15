@@ -59,6 +59,27 @@ impl<T> Series<T> {
     }
 }
 
+impl<T: Reset> Series<T> {
+    fn update_reset(&mut self, f: impl FnOnce(&mut T) -> Result<()>) -> Result<()> {
+        self.update(|slot| {
+            slot.reset();
+            f(slot)
+        })
+    }
+}
+
+impl<T> Series<Vec<T>> {
+    /// 遍历当前列表并与上一轮按名称匹配：产出 `(当前项, Option<(上一轮项, 间隔秒数)>)`。
+    fn iter_matched(&self, key: fn(&T) -> &str) -> impl Iterator<Item = (&T, Option<(&T, f64)>)> {
+        let pair = self.pair();
+        let cur = self.current().map_or(&[][..], |v| v.as_slice());
+        cur.iter().enumerate().map(move |(i, s)| {
+            let prev =
+                pair.and_then(|(_, prev, dt)| match_by_name(prev, i, key(s), key).map(|p| (p, dt)));
+            (s, prev)
+        })
+    }
+}
 /// 一次刷新的结果。
 #[derive(Debug, Default)]
 pub struct RefreshReport {
@@ -78,7 +99,6 @@ impl RefreshReport {
 
 pub struct Monitor<D: Device> {
     device: D,
-    capabilities: Refresh,
     process_fields: ProcessFields,
     cpu: Series<CpuSample>,
     memory: Series<MemorySample>,
@@ -90,11 +110,9 @@ pub struct Monitor<D: Device> {
 }
 
 impl<D: Device> Monitor<D> {
-    pub fn new(mut device: D) -> Self {
-        let capabilities = device.capabilities();
+    pub fn new(device: D) -> Self {
         Self {
             device,
-            capabilities,
             process_fields: ProcessFields::empty(),
             cpu: Series::default(),
             memory: Series::default(),
@@ -111,7 +129,11 @@ impl<D: Device> Monitor<D> {
     }
 
     pub fn capabilities(&self) -> Refresh {
-        self.capabilities
+        self.device.capabilities()
+    }
+
+    pub fn interface_addresses(&self) -> Vec<InterfaceAddr> {
+        self.device.interface_addresses()
     }
 
     pub fn device(&self) -> &D {
@@ -124,7 +146,6 @@ impl<D: Device> Monitor<D> {
 
     pub fn register_gpu(&mut self, probe: Box<dyn GpuProbe>) {
         self.device.register_gpu(probe);
-        self.capabilities |= Refresh::GPUS;
     }
 
     pub fn set_process_fields(&mut self, fields: ProcessFields) {
@@ -133,19 +154,18 @@ impl<D: Device> Monitor<D> {
 
     /// 刷新指定资源。单个资源失败不影响其他资源。
     pub fn refresh(&mut self, what: Refresh) -> RefreshReport {
-        let what = what & self.capabilities;
         let mut report = RefreshReport::default();
         let dev = &mut self.device;
 
         if what.contains(Refresh::CPU)
             && let Some(p) = dev.cpu()
         {
-            report.record(Refresh::CPU, self.cpu.update(|o| p.sample(o)));
+            report.record(Refresh::CPU, self.cpu.update_reset(|o| p.sample(o)));
         }
         if what.contains(Refresh::MEMORY)
             && let Some(p) = dev.memory()
         {
-            report.record(Refresh::MEMORY, self.memory.update(|o| p.sample(o)));
+            report.record(Refresh::MEMORY, self.memory.update_reset(|o| p.sample(o)));
         }
         if what.contains(Refresh::DISKS)
             && let Some(p) = dev.disk()
@@ -161,29 +181,31 @@ impl<D: Device> Monitor<D> {
         }
         if what.contains(Refresh::GPUS) {
             let probes = dev.gpus();
-            let mut first_err = None;
-            let mut ok_count = 0usize;
-            let r = self.gpus.update(|v| {
-                let mut sink = Sink::new(v);
-                for g in probes.iter_mut() {
-                    // 一个厂商后端失败不影响其他 GPU。
-                    match g.sample(&mut sink) {
-                        Ok(()) => ok_count += 1,
-                        Err(e) => {
-                            first_err.get_or_insert(e);
+            if !probes.is_empty() {
+                let mut errs = Vec::new();
+                let mut ok_count = 0usize;
+                let r = self.gpus.update(|v| {
+                    let mut sink = Sink::new(v);
+                    for g in probes.iter_mut() {
+                        let mark = sink.len();
+                        // 一个厂商后端失败不影响其他 GPU，并回滚该后端中途写入的不完整条目。
+                        match g.sample(&mut sink) {
+                            Ok(()) => ok_count += 1,
+                            Err(e) => {
+                                sink.truncate(mark);
+                                errs.push(e);
+                            }
                         }
                     }
+                    if ok_count == 0 && !errs.is_empty() {
+                        return Err(errs.remove(0));
+                    }
+                    Ok(())
+                });
+                report.record(Refresh::GPUS, r);
+                for e in errs {
+                    report.errors.push((Refresh::GPUS, e));
                 }
-                if ok_count == 0
-                    && let Some(e) = first_err.take()
-                {
-                    return Err(e);
-                }
-                Ok(())
-            });
-            report.record(Refresh::GPUS, r);
-            if let Some(e) = first_err {
-                report.errors.push((Refresh::GPUS, e));
             }
         }
         if what.contains(Refresh::PROCESSES)
@@ -236,49 +258,27 @@ impl<D: Device> Monitor<D> {
     // ---------------------------- 磁盘 ----------------------------
 
     pub fn disks(&self) -> impl Iterator<Item = DiskView<'_>> + '_ {
-        let pair = self.disks.pair();
-        let cur = self.disks.current().map_or(&[][..], |v| v.as_slice());
-        cur.iter().enumerate().map(move |(i, s)| {
-            let Some((_, prev, dt)) = pair else {
-                return DiskView {
-                    sample: s,
-                    read_rate: None,
-                    write_rate: None,
-                    busy_percent: None,
-                };
-            };
-            match match_by_name(prev, i, &s.name, |d| &d.name) {
-                Some(p) => DiskView {
-                    sample: s,
-                    read_rate: Some(rate(s.read_bytes, p.read_bytes, dt)),
-                    write_rate: Some(rate(s.write_bytes, p.write_bytes, dt)),
-                    busy_percent: Some((rate(s.busy_ms, p.busy_ms, dt) / 10.0).min(100.0) as f32),
-                },
-                None => DiskView {
-                    sample: s,
-                    read_rate: None,
-                    write_rate: None,
-                    busy_percent: None,
-                },
-            }
-        })
+        self.disks
+            .iter_matched(|d| d.name.as_str())
+            .map(|(s, prev)| DiskView {
+                sample: s,
+                read_rate: prev.map(|(p, dt)| rate(s.read_bytes, p.read_bytes, dt)),
+                write_rate: prev.map(|(p, dt)| rate(s.write_bytes, p.write_bytes, dt)),
+                busy_percent: prev
+                    .map(|(p, dt)| (rate(s.busy_ms, p.busy_ms, dt) / 10.0).min(100.0) as f32),
+            })
     }
 
     // ---------------------------- 网络 ----------------------------
 
     pub fn networks(&self) -> impl Iterator<Item = NetworkView<'_>> + '_ {
-        let pair = self.networks.pair();
-        let cur = self.networks.current().map_or(&[][..], |v| v.as_slice());
-        cur.iter().enumerate().map(move |(i, s)| {
-            let prev = pair.and_then(|(_, prev, dt)| {
-                match_by_name(prev, i, &s.name, |n| &n.name).map(|p| (p, dt))
-            });
-            NetworkView {
+        self.networks
+            .iter_matched(|n| n.name.as_str())
+            .map(|(s, prev)| NetworkView {
                 sample: s,
                 rx_rate: prev.map(|(p, dt)| rate(s.rx_bytes, p.rx_bytes, dt)),
                 tx_rate: prev.map(|(p, dt)| rate(s.tx_bytes, p.tx_bytes, dt)),
-            }
-        })
+            })
     }
 
     // ----------------------------- GPU -----------------------------
@@ -389,7 +389,7 @@ fn match_by_name<'a, T>(
     prev: &'a [T],
     i: usize,
     name: &str,
-    key: impl Fn(&T) -> &String,
+    key: impl Fn(&T) -> &str,
 ) -> Option<&'a T> {
     prev.get(i)
         .filter(|p| key(p) == name)
@@ -491,6 +491,13 @@ mod tests {
         fn system(&self) -> &System {
             &self.system
         }
+        fn capabilities(&self) -> Refresh {
+            let mut c = Refresh::CPU | Refresh::PROCESSES;
+            if !self.gpus.is_empty() {
+                c |= Refresh::GPUS;
+            }
+            c
+        }
         fn cpu(&mut self) -> Option<&mut MockCpu> {
             Some(&mut self.cpu)
         }
@@ -585,5 +592,57 @@ mod tests {
         assert_eq!(r.errors.len(), 1);
         assert_eq!(m.gpus().len(), 1);
         assert_eq!(m.gpus()[0].name, "GPU0");
+    }
+
+    #[test]
+    fn gpu_partial_failure_rolls_back_and_reports_all_errors() {
+        struct PartialFailGpu;
+        impl GpuProbe for PartialFailGpu {
+            fn sample(&mut self, out: &mut Sink<'_, GpuSample>) -> Result<()> {
+                let g = out.push();
+                g.name.push_str("partial-garbage");
+                Err(Error::Parse("mid-sample fail"))
+            }
+        }
+
+        let mut m = mock_monitor();
+        // 直接通过 device_mut 注册也能立即反映在 capabilities() 中。
+        m.device_mut().register_gpu(Box::new(MockGpu {
+            name: "GPU0",
+            fail: false,
+        }));
+        m.device_mut().register_gpu(Box::new(PartialFailGpu));
+        m.device_mut().register_gpu(Box::new(MockGpu {
+            name: "GPU2",
+            fail: true,
+        }));
+        assert!(m.capabilities().contains(Refresh::GPUS));
+
+        let r = m.refresh(Refresh::GPUS);
+        assert!(r.updated.contains(Refresh::GPUS));
+        assert_eq!(r.errors.len(), 2, "all failing probes must report errors");
+        assert_eq!(m.gpus().len(), 1, "partial writes must be rolled back");
+        assert_eq!(m.gpus()[0].name, "GPU0");
+    }
+
+    #[test]
+    fn sink_resets_reused_slots_preserving_capacity() {
+        let mut buf: Vec<GpuSample> = Vec::new();
+        {
+            let mut sink = Sink::new(&mut buf);
+            let g = sink.push();
+            g.name.push_str("long-gpu-name-for-capacity");
+            g.temperature = Some(77.0);
+            g.suspended = true;
+        }
+        let cap = buf[0].name.capacity();
+        {
+            let mut sink = Sink::new(&mut buf);
+            let g = sink.push();
+            assert!(g.name.is_empty());
+            assert_eq!(g.name.capacity(), cap);
+            assert!(g.temperature.is_none());
+            assert!(!g.suspended);
+        }
     }
 }

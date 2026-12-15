@@ -16,11 +16,11 @@ struct Card {
     name: String,
     vendor: GpuVendor,
     pm: RuntimePm,
-    busy: Option<ProcFile>,
-    vram_used: Option<ProcFile>,
+    busy: Option<SysfsAttr>,
+    vram_used: Option<SysfsAttr>,
     vram_total: Option<u64>,
-    temperature: Option<ProcFile>,
-    power: Option<ProcFile>,
+    temperature: Option<SysfsAttr>,
+    power: Option<SysfsAttr>,
 }
 
 impl Card {
@@ -55,8 +55,7 @@ impl DrmGpus {
 
         let cards: Vec<_> = paths
             .iter()
-            .map(|p| open_card(p))
-            .filter(|c| !(skip_nvidia && c.vendor == GpuVendor::Nvidia))
+            .filter_map(|p| open_card(p, skip_nvidia))
             // 没有任何可采集指标的卡（bochs、virtio-gpu 等虚拟显示适配器）不算 GPU。
             .filter(Card::has_metrics)
             .collect();
@@ -64,7 +63,7 @@ impl DrmGpus {
     }
 }
 
-fn open_card(card: &Path) -> Card {
+fn open_card(card: &Path, skip_nvidia: bool) -> Option<Card> {
     let dev = card.join("device");
     let vendor = match read_string(dev.join("vendor")).as_deref() {
         Some("0x1002") => GpuVendor::Amd,
@@ -72,6 +71,9 @@ fn open_card(card: &Path) -> Card {
         Some("0x8086") => GpuVendor::Intel,
         _ => GpuVendor::Unknown,
     };
+    if skip_nvidia && vendor == GpuVendor::Nvidia {
+        return None;
+    }
     let driver = fs::read_link(dev.join("driver"))
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -92,27 +94,27 @@ fn open_card(card: &Path) -> Card {
         .and_then(|e| e.ok())
         .map(|e| e.path());
 
-    Card {
+    Some(Card {
         name,
         vendor,
         pm: RuntimePm::for_device(&dev),
-        busy: ProcFile::open(dev.join("gpu_busy_percent")).ok(),
-        vram_used: ProcFile::open(dev.join("mem_info_vram_used")).ok(),
+        busy: SysfsAttr::open(dev.join("gpu_busy_percent")).ok(),
+        vram_used: SysfsAttr::open(dev.join("mem_info_vram_used")).ok(),
         vram_total: read_string(dev.join("mem_info_vram_total")).and_then(|s| s.parse().ok()),
         temperature: hwmon
             .as_ref()
-            .and_then(|h| ProcFile::open(h.join("temp1_input")).ok()),
+            .and_then(|h| SysfsAttr::open(h.join("temp1_input")).ok()),
         power: hwmon.as_ref().and_then(|h| {
-            ProcFile::open(h.join("power1_average"))
-                .or_else(|_| ProcFile::open(h.join("power1_input")))
+            SysfsAttr::open(h.join("power1_average"))
+                .or_else(|_| SysfsAttr::open(h.join("power1_input")))
                 .ok()
         }),
-    }
+    })
 }
 
 impl GpuProbe for DrmGpus {
     fn sample(&mut self, out: &mut Sink<'_, GpuSample>) -> Result<()> {
-        for c in &mut self.cards {
+        for c in &self.cards {
             let g = out.push();
             set_str(&mut g.name, &c.name);
             g.vendor = c.vendor;
@@ -120,26 +122,24 @@ impl GpuProbe for DrmGpus {
             // 读取 amdgpu 的 sysfs 属性会唤醒挂起的设备，挂起时跳过。
             g.suspended = c.pm.is_suspended();
             if g.suspended {
-                (g.utilization, g.memory_used, g.temperature, g.power_mw) =
-                    (None, None, None, None);
                 continue;
             }
             g.utilization = c
                 .busy
-                .as_mut()
-                .and_then(|f| f.read_u64().ok())
+                .as_ref()
+                .and_then(SysfsAttr::read_u64)
                 .map(|v| v as f32);
-            g.memory_used = c.vram_used.as_mut().and_then(|f| f.read_u64().ok());
+            g.memory_used = c.vram_used.as_ref().and_then(SysfsAttr::read_u64);
             g.temperature = c
                 .temperature
-                .as_mut()
-                .and_then(|f| f.read_i64().ok())
+                .as_ref()
+                .and_then(SysfsAttr::read_i64)
                 .map(|m| m as f32 / 1000.0);
             // hwmon 功耗单位为微瓦。
             g.power_mw = c
                 .power
-                .as_mut()
-                .and_then(|f| f.read_u64().ok())
+                .as_ref()
+                .and_then(SysfsAttr::read_u64)
                 .map(|uw| (uw / 1000) as u32);
         }
         Ok(())

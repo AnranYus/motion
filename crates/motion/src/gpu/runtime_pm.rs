@@ -44,7 +44,7 @@ impl RuntimePm {
         }
     }
 
-    pub fn is_suspended(&mut self) -> bool {
+    pub fn is_suspended(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(f) = &self.status {
             let mut buf = [0u8; 16];
@@ -67,7 +67,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("power")).unwrap();
         let status = dir.join("power/runtime_status");
         std::fs::write(&status, "suspended\n").unwrap();
-        let mut pm = RuntimePm::for_device(&dir);
+        let pm = RuntimePm::for_device(&dir);
         assert!(pm.is_suspended());
         // 同一文件句柄重读能看到新状态。
         std::fs::write(&status, "active\n").unwrap();

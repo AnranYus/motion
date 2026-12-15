@@ -170,7 +170,6 @@ impl GpuProbe for Nvml {
             s.vendor = GpuVendor::Nvidia;
             s.suspended = g.pm.is_suspended();
             s.memory_total = g.memory_total;
-            (s.utilization, s.memory_used, s.temperature, s.power_mw) = (None, None, None, None);
             if s.suspended || g.lost {
                 continue;
             }

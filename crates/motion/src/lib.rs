@@ -27,7 +27,8 @@ pub mod platform;
 pub mod tree;
 
 pub use device::{
-    CpuProbe, Device, DiskProbe, GpuProbe, MemoryProbe, NetworkProbe, Never, ProcessProbe, Sink,
+    CpuProbe, Device, DiskProbe, GpuProbe, MemoryProbe, NetworkProbe, Never, ProcessProbe, Reset,
+    Sink,
 };
 pub use error::{Error, Result};
 pub use model::*;

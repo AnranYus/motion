@@ -86,18 +86,6 @@ mod sys {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
-mod sys {
-    use std::ffi::{CStr, c_void};
-    pub fn open(_: &str) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-    pub fn sym(_: *mut c_void, _: &CStr) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-    pub fn close(_: *mut c_void) {}
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

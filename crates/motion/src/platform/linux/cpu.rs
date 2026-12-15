@@ -9,15 +9,17 @@ use crate::model::{CpuSample, CpuTimes};
 pub struct LinuxCpu {
     stat: ProcFile,
     loadavg: Option<ProcFile>,
-    freq: Vec<Option<ProcFile>>,
-    temperature: Option<ProcFile>,
+    freq: Vec<Option<SysfsAttr>>,
+    temperature: Option<SysfsAttr>,
 }
 
 impl LinuxCpu {
-    pub fn open(logical_cores: u32) -> io::Result<Self> {
-        let freq: Vec<_> = (0..logical_cores)
+    pub fn open() -> io::Result<Self> {
+        // 按已配置 CPU 槽位数打开频率文件，避免某核离线时与 /proc/stat 的 cpuN 编号错位。
+        let slots = sysconf(libc::_SC_NPROCESSORS_CONF).unwrap_or(1) as u32;
+        let freq: Vec<_> = (0..slots)
             .map(|i| {
-                ProcFile::open(format!(
+                SysfsAttr::open(format!(
                     "/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq"
                 ))
                 .ok()
@@ -71,24 +73,24 @@ impl CpuProbe for LinuxCpu {
         });
 
         out.frequency_mhz.resize(self.freq.len(), 0);
-        for (mhz, f) in out.frequency_mhz.iter_mut().zip(&mut self.freq) {
+        for (mhz, f) in out.frequency_mhz.iter_mut().zip(&self.freq) {
             *mhz = f
-                .as_mut()
-                .and_then(|f| f.read_u64().ok())
+                .as_ref()
+                .and_then(SysfsAttr::read_u64)
                 .map_or(0, |khz| (khz / 1000) as u32);
         }
 
         out.temperature = self
             .temperature
-            .as_mut()
-            .and_then(|f| f.read_i64().ok())
+            .as_ref()
+            .and_then(SysfsAttr::read_i64)
             .map(|milli| milli as f32 / 1000.0);
         Ok(())
     }
 }
 
 /// 在 hwmon / thermal_zone 中寻找 CPU 封装温度传感器。
-fn find_cpu_temperature() -> Option<ProcFile> {
+fn find_cpu_temperature() -> Option<SysfsAttr> {
     const HWMON: &[&str] = &[
         "coretemp",
         "k10temp",
@@ -98,7 +100,7 @@ fn find_cpu_temperature() -> Option<ProcFile> {
     ];
     const ZONES: &[&str] = &["x86_pkg_temp", "cpu-thermal", "cpu_thermal", "soc-thermal"];
 
-    let find = |dir: &str, name_file: &str, names: &[&str], input: &str| -> Option<ProcFile> {
+    let find = |dir: &str, name_file: &str, names: &[&str], input: &str| -> Option<SysfsAttr> {
         let mut entries: Vec<_> = fs::read_dir(dir)
             .ok()?
             .flatten()
@@ -109,7 +111,7 @@ fn find_cpu_temperature() -> Option<ProcFile> {
             let name = read_string(p.join(name_file))?;
             names
                 .contains(&name.as_str())
-                .then(|| ProcFile::open(p.join(input)).ok())?
+                .then(|| SysfsAttr::open(p.join(input)).ok())?
         })
     };
 
@@ -118,11 +120,7 @@ fn find_cpu_temperature() -> Option<ProcFile> {
 }
 
 fn parse_times(b: &[u8]) -> CpuTimes {
-    let mut v = [0u64; 8];
-    for (slot, x) in v.iter_mut().zip(fields(b)) {
-        *slot = parse_u64(x);
-    }
-    let [user, nice, system, idle, iowait, irq, softirq, steal] = v;
+    let [user, nice, system, idle, iowait, irq, softirq, steal] = parse_u64_fields(fields(b));
     CpuTimes {
         user,
         nice,

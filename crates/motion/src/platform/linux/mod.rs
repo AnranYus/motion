@@ -9,14 +9,13 @@ mod util;
 
 pub use cpu::LinuxCpu;
 pub use disk::LinuxDisk;
-pub use gpu::DrmGpus;
 pub use memory::LinuxMemory;
 pub use network::LinuxNetwork;
 pub use process::LinuxProcesses;
 
 use crate::device::{Device, GpuProbe};
 use crate::error::Result;
-use crate::model::System;
+use crate::model::{InterfaceAddr, Refresh, System};
 
 pub struct LinuxDevice {
     system: System,
@@ -38,11 +37,11 @@ impl LinuxDevice {
         if let Some(nvml) = nvml {
             gpus.push(Box::new(nvml));
         }
-        if let Some(drm) = DrmGpus::discover(has_nvml) {
+        if let Some(drm) = gpu::DrmGpus::discover(has_nvml) {
             gpus.push(Box::new(drm));
         }
         Ok(Self {
-            cpu: LinuxCpu::open(system.cpu.logical_cores).ok(),
+            cpu: LinuxCpu::open().ok(),
             memory: LinuxMemory::open().ok(),
             disk: LinuxDisk::open().ok(),
             network: LinuxNetwork::open().ok(),
@@ -62,6 +61,31 @@ impl Device for LinuxDevice {
 
     fn system(&self) -> &System {
         &self.system
+    }
+    fn capabilities(&self) -> Refresh {
+        let mut c = Refresh::empty();
+        if self.cpu.is_some() {
+            c |= Refresh::CPU;
+        }
+        if self.memory.is_some() {
+            c |= Refresh::MEMORY;
+        }
+        if self.disk.is_some() {
+            c |= Refresh::DISKS;
+        }
+        if self.network.is_some() {
+            c |= Refresh::NETWORKS;
+        }
+        if self.process.is_some() {
+            c |= Refresh::PROCESSES;
+        }
+        if !self.gpus.is_empty() {
+            c |= Refresh::GPUS;
+        }
+        c
+    }
+    fn interface_addresses(&self) -> Vec<InterfaceAddr> {
+        crate::platform::interface_addresses()
     }
     fn cpu(&mut self) -> Option<&mut LinuxCpu> {
         self.cpu.as_mut()

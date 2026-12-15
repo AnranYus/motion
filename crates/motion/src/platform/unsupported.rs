@@ -3,7 +3,7 @@
 
 use crate::device::*;
 use crate::error::Result;
-use crate::model::System;
+use crate::model::{InterfaceAddr, Refresh, System};
 
 pub struct UnsupportedDevice {
     system: System,
@@ -37,6 +37,16 @@ impl Device for UnsupportedDevice {
 
     fn system(&self) -> &System {
         &self.system
+    }
+    fn capabilities(&self) -> Refresh {
+        if self.gpus.is_empty() {
+            Refresh::empty()
+        } else {
+            Refresh::GPUS
+        }
+    }
+    fn interface_addresses(&self) -> Vec<InterfaceAddr> {
+        crate::platform::interface_addresses()
     }
     fn cpu(&mut self) -> Option<&mut Never> {
         None
