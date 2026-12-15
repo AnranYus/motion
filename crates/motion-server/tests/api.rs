@@ -15,11 +15,11 @@ const AGENT: &str = "agent-secret";
 const ADMIN: &str = "admin-secret";
 
 struct Server {
-    _dir: tempfile::TempDir,
     state: Arc<AppState>,
+    _dir: tempfile::TempDir,
 }
 
-fn server() -> (axum::Router, Server) {
+fn server() -> (Server, axum::Router) {
     let dir = tempfile::tempdir().unwrap();
     let state = Arc::new(
         AppState::open(StoreConfig::default(), &dir.path().join("t.db"))
@@ -27,7 +27,27 @@ fn server() -> (axum::Router, Server) {
             .with_agent_token(Some(AGENT.into()))
             .with_admin_token(Some(ADMIN.into())),
     );
-    (app(state.clone()), Server { _dir: dir, state })
+    let router = app(state.clone());
+    (Server { state, _dir: dir }, router)
+}
+
+struct Resp {
+    status: StatusCode,
+    headers: header::HeaderMap,
+    json: Value,
+}
+
+impl Resp {
+    fn header(&self, name: header::HeaderName) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+    fn cookies(&self) -> Vec<String> {
+        self.headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    }
 }
 
 fn request(method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
@@ -40,6 +60,18 @@ fn request(method: &str, uri: &str, token: Option<&str>, body: Option<Value>) ->
         .unwrap()
 }
 
+async fn send(app: &axum::Router, req: Request<Body>) -> Resp {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    Resp {
+        status,
+        headers,
+        json: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    }
+}
+
 async fn call(
     app: &axum::Router,
     method: &str,
@@ -47,23 +79,9 @@ async fn call(
     token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value, String) {
-    let res = app
-        .clone()
-        .oneshot(request(method, uri, token, body))
-        .await
-        .unwrap();
-    let status = res.status();
-    let ctype = res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .map(|v| v.to_str().unwrap().to_owned())
-        .unwrap_or_default();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        ctype,
-    )
+    let r = send(app, request(method, uri, token, body)).await;
+    let ctype = r.header(header::CONTENT_TYPE).unwrap_or("").to_owned();
+    (r.status, r.json, ctype)
 }
 
 fn hello() -> Value {
@@ -100,7 +118,7 @@ fn report(seq: u64, t: u64, cpu: f64, version: u64) -> Value {
 
 #[tokio::test]
 async fn access_levels() {
-    let (app, _srv) = server();
+    let (_srv, app) = server();
     // agent 上报需要 agent token；admin token 不能用于上报。
     let (s, b, _) = call(&app, "PUT", "/api/v1/agents/a1", None, Some(hello())).await;
     assert_eq!(
@@ -189,13 +207,46 @@ async fn access_levels() {
     let (_, h, _) = call(&app, "GET", "/api/v1/health", Some(ADMIN), None).await;
     assert_eq!(h["agents"], 1);
     let (_, sess, _) = call(&app, "GET", "/api/v1/auth/session", Some(ADMIN), None).await;
-    assert_eq!(sess, json!({"admin": true, "login_available": false}));
-    let (_, sess, _) = call(&app, "GET", "/api/v1/auth/session", None, None).await;
-    assert_eq!(sess["admin"], false);
+    assert_eq!(
+        sess,
+        json!({"admin": true, "login_available": false, "agent_token": AGENT})
+    );
+    for token in [None, Some(AGENT), Some("wrong")] {
+        let (_, sess, _) = call(&app, "GET", "/api/v1/auth/session", token, None).await;
+        assert_eq!(sess, json!({"admin": false, "login_available": false}));
+    }
+    let r = send(
+        &app,
+        request("GET", "/api/v1/auth/session", Some(ADMIN), None),
+    )
+    .await;
+    assert_eq!(r.header(header::CACHE_CONTROL), Some("no-store"));
     // 未配置 OAuth 时没有登录入口。
     assert_eq!(
         call(&app, "GET", "/api/v1/auth/login", None, None).await.0,
         StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn admin_session_omits_agent_token_when_unset_or_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(Arc::new(
+        AppState::open(StoreConfig::default(), &dir.path().join("t.db"))
+            .unwrap()
+            .with_agent_token(Some(String::new()))
+            .with_admin_token(Some(ADMIN.into())),
+    ));
+    let (s, sess, _) = call(&app, "GET", "/api/v1/auth/session", Some(ADMIN), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(sess, json!({"admin": true, "login_available": false}));
+    assert!(sess.get("agent_token").is_none());
+    // 空 agent_token 视为未配置，不鉴权。
+    assert_eq!(
+        call(&app, "PUT", "/api/v1/agents/a1", None, Some(hello()))
+            .await
+            .0,
+        StatusCode::OK
     );
 }
 
@@ -223,7 +274,7 @@ async fn no_admin_without_credentials() {
 
 #[tokio::test]
 async fn full_flow() {
-    let (app, srv) = server();
+    let (srv, app) = server();
 
     // 未注册时上报 → unknown_agent，agent 据此重新 Hello。
     let (s, b, _) = call(
@@ -247,7 +298,15 @@ async fn full_flow() {
         json!({"version": version, "report_interval_ms": 5000, "process_interval_ms": 0, "process_limit": 0})
     );
 
-    let base = now_ms() - 30_000;
+    // 锚定在当前 15 分钟格内，避免跨整点 15 分钟边界导致两点落入不同格引起偶发失败。
+    let bucket = 900_000u64;
+    let now = now_ms();
+    let bucket_start = (now / bucket) * bucket;
+    let base = if now - bucket_start >= 10_000 {
+        now - 10_000
+    } else {
+        bucket_start
+    };
     for (i, cpu) in [12.5, 80.0].into_iter().enumerate() {
         let (s, ack, _) = call(
             &app,
@@ -320,7 +379,9 @@ async fn full_flow() {
     assert_eq!(m["cpu"], json!([12.5, 80.0]));
     assert_eq!(m["net_rx_bps"], json!([100, 100]));
 
-    // 压力墙：最后一格包含刚才的两个点，压力 = max(cpu, mem) → 平均 (40+80)/2，峰值 80。
+    // 压力墙：四维混合模型（0.5*加权均值 + 0.5*单项最高，权重 CPU 35/内存 25/IO 20/网络 20）。
+    // 点 0 (cpu=12.5, mem=40, io=1, net≈0) ≈ 27.29；点 1 (cpu=80, mem=40, io=1, net≈0) ≈ 59.10。
+    // 平均 ≈ 43，峰值 ≈ 59。
     let (_, w, _) = call(&app, "GET", "/api/v1/wall", Some(ADMIN), None).await;
     assert_eq!(
         (w["buckets"].as_u64(), w["bucket_ms"].as_u64()),
@@ -333,7 +394,7 @@ async fn full_flow() {
     let last = cells.iter().rposition(|v| !v.is_null()).unwrap();
     assert_eq!(
         (cells[last].as_u64(), row["peak"][last].as_u64()),
-        (Some(60), Some(80))
+        (Some(43), Some(59))
     );
     assert_eq!(row["uptime"], 100.0);
 
@@ -386,7 +447,7 @@ async fn read_events(body: &mut Body, n: usize) -> Vec<(String, Value)> {
 
 #[tokio::test]
 async fn stream_pushes_snapshot_then_changes() {
-    let (app, srv) = server();
+    let (srv, app) = server();
     let res = app
         .clone()
         .oneshot(request("GET", "/api/v1/stream", Some(ADMIN), None))
@@ -427,7 +488,7 @@ async fn stream_pushes_snapshot_then_changes() {
 
 #[tokio::test]
 async fn rejects_bad_input() {
-    let (app, _srv) = server();
+    let (_srv, app) = server();
     for (method, path, token, body) in [
         ("PUT", "/api/v1/agents/bad%2Fid", Some(AGENT), Some(hello())),
         ("GET", "/api/v1/agents/bad%2Fid", None, None),
@@ -456,10 +517,30 @@ async fn rejects_bad_input() {
 
 #[tokio::test]
 async fn frontend_routing() {
-    let (app, _srv) = server();
-    let (s, _, ctype) = call(&app, "GET", "/", None, None).await;
-    assert_eq!(s, StatusCode::OK);
-    assert!(ctype.starts_with("text/html"));
+    let (_srv, app) = server();
+    let r = send(&app, request("GET", "/", None, None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.header(header::CONTENT_TYPE)
+            .unwrap_or("")
+            .starts_with("text/html")
+    );
+    // 弱 ETag（反向代理压缩常见形式）与逗号列表均应命中 304。
+    let etag = r.header(header::ETAG).unwrap().to_owned();
+    for inm in [
+        format!("W/{etag}"),
+        format!("\"other\", W/{etag}"),
+        "*".into(),
+    ] {
+        let mut req = request("GET", "/", None, None);
+        req.headers_mut()
+            .insert(header::IF_NONE_MATCH, inm.parse().unwrap());
+        assert_eq!(
+            send(&app, req).await.status,
+            StatusCode::NOT_MODIFIED,
+            "{inm}"
+        );
+    }
     // 前端路由回退到 index.html
     let (s, _, ctype) = call(&app, "GET", "/hosts/web-01", None, None).await;
     assert_eq!((s, ctype.starts_with("text/html")), (StatusCode::OK, true));
@@ -524,7 +605,7 @@ async fn mock_provider() -> String {
     issuer
 }
 
-fn oidc_server(issuer: &str) -> (axum::Router, Server) {
+fn oidc_server(issuer: &str) -> (Server, axum::Router) {
     use motion_server::auth::{Oidc, OidcConfig};
     let dir = tempfile::tempdir().unwrap();
     let oidc = Oidc::new(OidcConfig {
@@ -542,7 +623,8 @@ fn oidc_server(issuer: &str) -> (axum::Router, Server) {
             .with_agent_token(Some(AGENT.into()))
             .with_oidc(Some(oidc)),
     );
-    (app(state.clone()), Server { _dir: dir, state })
+    let router = app(state.clone());
+    (Server { state, _dir: dir }, router)
 }
 
 /// 发请求并返回 (状态, Location, Set-Cookie 列表, JSON)。
@@ -556,30 +638,10 @@ async fn raw(
     if let Some(c) = cookie {
         req = req.header(header::COOKIE, c);
     }
-    let res = app
-        .clone()
-        .oneshot(req.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    let loc = res
-        .headers()
-        .get(header::LOCATION)
-        .map(|v| v.to_str().unwrap().to_owned())
-        .unwrap_or_default();
-    let cookies = res
-        .headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .map(|v| v.to_str().unwrap().to_owned())
-        .collect();
-    let body = res.into_body().collect().await.unwrap().to_bytes();
-    (
-        status,
-        loc,
-        cookies,
-        serde_json::from_slice(&body).unwrap_or(Value::Null),
-    )
+    let r = send(app, req.body(Body::empty()).unwrap()).await;
+    let loc = r.header(header::LOCATION).unwrap_or("").to_owned();
+    let cookies = r.cookies();
+    (r.status, loc, cookies, r.json)
 }
 
 fn query_param(url: &str, key: &str) -> String {
@@ -628,7 +690,7 @@ async fn start_login(app: &axum::Router, return_to: &str) -> (String, String, St
 #[tokio::test]
 async fn oauth_login_flow() {
     let issuer = mock_provider().await;
-    let (app, _srv) = oidc_server(&issuer);
+    let (_srv, app) = oidc_server(&issuer);
     let (_, sess, _) = call(&app, "GET", "/api/v1/auth/session", None, None).await;
     assert_eq!(sess, json!({"admin": false, "login_available": true}));
 
@@ -651,7 +713,12 @@ async fn oauth_login_flow() {
     let (_, _, _, sess) = raw(&app, "GET", "/api/v1/auth/session", Some(&session)).await;
     assert_eq!(
         sess,
-        json!({"admin": true, "email": "admin@example.com", "login_available": true})
+        json!({
+            "admin": true,
+            "email": "admin@example.com",
+            "login_available": true,
+            "agent_token": AGENT,
+        })
     );
     let (s, _, _, _) = raw(&app, "GET", "/api/v1/agents/nope/processes", Some(&session)).await;
     assert_eq!(
@@ -664,18 +731,34 @@ async fn oauth_login_flow() {
     let (_, loc, _, _) = raw(&app, "GET", &cb, Some(&login_cookie)).await;
     assert_eq!(loc, "/?login_error=invalid");
 
-    // 退出后会话失效。
+    // 打开一条空闲管理员 SSE 流：退出登录后应立即结束，无需等待下一个业务事件。
+    let sse_req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/stream")
+        .header(header::COOKIE, &session)
+        .body(Body::empty())
+        .unwrap();
+    let sse_res = app.clone().oneshot(sse_req).await.unwrap();
+    let mut sse_body = sse_res.into_body();
+    let first = read_events(&mut sse_body, 1).await;
+    assert_eq!(first[0].0, "snapshot");
+
+    // 退出后会话失效，空闲 SSE 流也立刻关闭。
     let (s, _, cookies, _) = raw(&app, "POST", "/api/v1/auth/logout", Some(&session)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert!(cookies[0].starts_with("motion_session=;") && cookies[0].contains("Max-Age=0"));
+    let end = tokio::time::timeout(Duration::from_secs(2), sse_body.frame())
+        .await
+        .expect("idle admin SSE should close immediately on logout");
+    assert!(end.is_none());
     let (_, _, _, sess) = raw(&app, "GET", "/api/v1/auth/session", Some(&session)).await;
-    assert_eq!(sess["admin"], false);
+    assert_eq!(sess, json!({"admin": false, "login_available": true}));
 }
 
 #[tokio::test]
 async fn oauth_login_rejections() {
     let issuer = mock_provider().await;
-    let (app, _srv) = oidc_server(&issuer);
+    let (_srv, app) = oidc_server(&issuer);
 
     // 不在白名单的账号：登录本身成功，但不发会话。
     let (state, nonce, cookie) = start_login(&app, "/").await;
@@ -719,7 +802,7 @@ async fn oauth_login_rejections() {
 
 #[tokio::test]
 async fn stream_is_redacted_for_public() {
-    let (app, _srv) = server();
+    let (_srv, app) = server();
     let res = app
         .clone()
         .oneshot(request("GET", "/api/v1/stream", None, None))
@@ -754,6 +837,7 @@ async fn client_ip_from_trusted_proxy_only() {
 
     for (peer, expected) in [
         ("127.0.0.1:5000", "203.0.113.7"),
+        ("[::ffff:127.0.0.1]:5000", "203.0.113.7"),
         ("198.51.100.2:5000", "198.51.100.2"),
     ] {
         let mut req = request("PUT", &format!("/api/v1/agents/{id}"), None, Some(hello()));

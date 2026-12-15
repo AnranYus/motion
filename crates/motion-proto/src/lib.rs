@@ -28,11 +28,13 @@ pub use metrics::{
 };
 pub use query::{
     AgentDetail, AgentStatus, AgentSummary, Health, Level, MetricSeries, Overview, ProcessList,
-    Removed, Session, Spark, SummaryMetrics, Thresholds, Wall, WallRow,
+    Redact, Removed, Session, Spark, SummaryMetrics, Thresholds, Wall, WallRow,
 };
 
 pub const API_VERSION: u32 = 1;
 pub const API_PREFIX: &str = "/api/v1";
+/// 物理网卡未上报链路速率时，用于归一化网络压力的默认参考带宽（Mbps）。
+pub const DEFAULT_NET_SPEED_MBPS: u32 = 1_000;
 
 /// agent 标识：1–64 个字符，仅允许 `[A-Za-z0-9._-]`。由 agent 首次启动时生成并持久化。
 pub type AgentId = String;
@@ -48,7 +50,7 @@ pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 
-pub(crate) fn round1(v: f32) -> f32 {
+pub fn round1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
 }
 

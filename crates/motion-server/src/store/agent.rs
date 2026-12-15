@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use motion_proto::*;
 
-use super::StoreConfig;
+use super::{AgentDetailView, ProcessListView, Shared, StoreConfig};
 use crate::db::AgentRecord;
 
 const MAX_TAGS: usize = 8;
@@ -32,27 +32,26 @@ pub(super) struct Agent {
     pub remote_addr: Option<String>,
     pub system: SystemInfo,
     pub registered_ms: u64,
-    pub last_seen: Instant,
+    /// 最近一次收到消息的单调时钟时刻；重启恢复且距今已超过系统运行时长或离线阈值时为 `None`。
+    pub last_seen: Option<Instant>,
     pub last_seen_ms: u64,
     pub last_seq: Option<u64>,
     pub latest: Option<Arc<Report>>,
     pub metrics: Option<SummaryMetrics>,
     pub spark: VecDeque<SparkPoint>,
-    pub processes: Option<(u64, Arc<Vec<ProcessMetrics>>)>,
+    pub processes: Option<(u64, Arc<[ProcessMetrics]>)>,
     /// 最近一次广播出去的状态，用于发现「转为离线」。
     pub status: AgentStatus,
+    /// 已被 `remove()`/`gc()` 删除；在途并发写入持锁后据此放弃，避免孤儿数据与主键冲突。
+    pub removed: bool,
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-fn r1(v: f32) -> f32 {
-    (v * 10.0).round() / 10.0
-}
-
 impl Agent {
-    pub fn new(key: i64, now: Instant, now_ms: u64) -> Self {
+    pub fn new(key: i64, now: Option<Instant>, now_ms: u64) -> Self {
         Self {
             key,
             agent_version: String::new(),
@@ -70,13 +69,18 @@ impl Agent {
             spark: VecDeque::new(),
             processes: None,
             status: AgentStatus::Online,
+            removed: false,
         }
     }
 
-    pub fn from_record(s: AgentRecord, now: Instant, now_ms: u64) -> Self {
-        // 用墙钟时间差还原单调时钟上的 last_seen。
-        let ago = Duration::from_millis(now_ms.saturating_sub(s.last_seen_ms));
-        let mut a = Self::new(s.key, now.checked_sub(ago).unwrap_or(now), s.last_seen_ms);
+    pub fn from_record(s: AgentRecord, cfg: &StoreConfig, now: Instant, now_ms: u64) -> Self {
+        // 用墙钟时间差还原单调时钟：若已超过离线阈值或系统刚重启导致单调时钟下溢，
+        // 明确置为 None（离线），避免把陈旧离线主机误判为在线或重置保留期。
+        let ago_ms = now_ms.saturating_sub(s.last_seen_ms);
+        let last_seen = (ago_ms <= cfg.offline_after_ms())
+            .then(|| now.checked_sub(Duration::from_millis(ago_ms)))
+            .flatten();
+        let mut a = Self::new(s.key, last_seen, s.last_seen_ms);
         a.agent_version = s.agent_version;
         a.name = s.name;
         a.tags = s.tags;
@@ -115,9 +119,14 @@ impl Agent {
         self.last_seq = None;
     }
 
-    pub fn apply_report(&mut self, mut report: Report, totals: &Totals, max_spark: usize) {
-        if let Some(p) = report.processes.take() {
-            self.processes = Some((report.timestamp_ms, Arc::new(p)));
+    pub fn apply_report(&mut self, mut report: Report, summary: SummaryMetrics, max_spark: usize) {
+        if let Some(p) = report.processes.take()
+            && self
+                .processes
+                .as_ref()
+                .is_none_or(|(t, _)| *t <= report.timestamp_ms)
+        {
+            self.processes = Some((report.timestamp_ms, Arc::from(p)));
         }
         // 断线补发的旧上报只写入历史，不覆盖更新的卡片数据。
         if self
@@ -125,12 +134,12 @@ impl Agent {
             .as_ref()
             .is_none_or(|l| l.timestamp_ms <= report.timestamp_ms)
         {
-            self.metrics = Some(SummaryMetrics::from_report(&report, totals));
             self.spark.push_back(SparkPoint {
                 t: report.timestamp_ms,
-                cpu: totals.cpu.map(r1),
-                gpu: totals.gpu.map(r1),
+                cpu: summary.cpu,
+                gpu: summary.gpu,
             });
+            self.metrics = Some(summary);
             // 断点会占位，多留一些余量。
             while self.spark.len() > max_spark * 2 {
                 self.spark.pop_front();
@@ -162,8 +171,9 @@ impl Agent {
     }
 
     pub fn is_online(&self, cfg: &StoreConfig, now: Instant) -> bool {
-        now.saturating_duration_since(self.last_seen)
-            <= Duration::from_millis(cfg.offline_after_ms())
+        self.last_seen.is_some_and(|t| {
+            now.saturating_duration_since(t) <= Duration::from_millis(cfg.offline_after_ms())
+        })
     }
 
     pub fn status(&self, cfg: &StoreConfig, now: Instant) -> AgentStatus {
@@ -233,36 +243,39 @@ impl Agent {
         }
     }
 
-    pub fn detail(&self, id: &str, cfg: &StoreConfig, now: Instant) -> AgentDetail {
-        AgentDetail {
-            summary: self.summary(id, cfg, now),
-            system: self.system.clone(),
-            gpus: self
-                .latest
-                .as_ref()
-                .map(|r| r.gpus.clone())
-                .unwrap_or_default(),
-            disks: self
-                .latest
-                .as_ref()
-                .map(|r| r.disks.clone())
-                .unwrap_or_default(),
-            agent_version: Some(self.agent_version.clone()).filter(|v| !v.is_empty()),
-            ips: self.ips.clone(),
-            remote_addr: self.remote_addr.clone(),
-            report: self.latest.clone(),
+    pub fn detail(&self, id: &str, cfg: &StoreConfig, now: Instant) -> AgentDetailView {
+        AgentDetailView {
+            detail: AgentDetail {
+                summary: self.summary(id, cfg, now),
+                system: self.system.clone(),
+                gpus: self
+                    .latest
+                    .as_ref()
+                    .map(|r| r.gpus.clone())
+                    .unwrap_or_default(),
+                disks: self
+                    .latest
+                    .as_ref()
+                    .map(|r| r.disks.clone())
+                    .unwrap_or_default(),
+                agent_version: Some(self.agent_version.clone()).filter(|v| !v.is_empty()),
+                ips: self.ips.clone(),
+                remote_addr: self.remote_addr.clone(),
+                report: None,
+            },
+            report: self.latest.clone().map(Shared),
         }
     }
 
-    pub fn process_list(&self) -> ProcessList {
+    pub fn process_list(&self) -> ProcessListView {
         match &self.processes {
-            Some((t, p)) => ProcessList {
+            Some((t, p)) => ProcessListView {
                 timestamp_ms: Some(*t),
-                processes: p.clone(),
+                processes: Shared(p.clone()),
             },
-            None => ProcessList {
+            None => ProcessListView {
                 timestamp_ms: None,
-                processes: Arc::default(),
+                processes: Shared(Arc::from([])),
             },
         }
     }

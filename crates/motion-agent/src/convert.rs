@@ -2,12 +2,8 @@
 //!
 //! 浮点值保留 1 位小数：`12.3` 比 `12.345678` 少一半字节，而监控场景不需要更高精度。
 
-use motion::{Device, Monitor};
-use motion_proto as proto;
-
-fn r1(x: f32) -> f32 {
-    (x * 10.0).round() / 10.0
-}
+use motion::{Device, InterfaceAddr, Monitor};
+use motion_proto::{self as proto, round1};
 
 fn bps(x: Option<f64>) -> u64 {
     x.map_or(0, |v| v.round() as u64)
@@ -37,10 +33,10 @@ pub fn report<D: Device>(m: &Monitor<D>, processes: Option<u32>) -> proto::Repor
     let cpu = m.cpu_usage().map(|usage| {
         let sample = m.cpu();
         proto::CpuMetrics {
-            usage: r1(usage),
-            cores: m.core_usage().map(r1).collect(),
+            usage: round1(usage),
+            cores: m.core_usage().map(round1).collect(),
             frequency_mhz: sample.map(|c| c.frequency_mhz.clone()).unwrap_or_default(),
-            temperature: sample.and_then(|c| c.temperature).map(r1),
+            temperature: sample.and_then(|c| c.temperature).map(round1),
             load_average: sample
                 .and_then(|c| c.load_average)
                 .map(|l| l.map(|v| (v * 100.0).round() / 100.0)),
@@ -66,7 +62,7 @@ pub fn report<D: Device>(m: &Monitor<D>, processes: Option<u32>) -> proto::Repor
             used: d.sample.used,
             read_bps: bps(d.read_rate),
             write_bps: bps(d.write_rate),
-            busy_percent: r1(d.busy_percent.unwrap_or(0.0)),
+            busy_percent: round1(d.busy_percent.unwrap_or(0.0)),
         })
         .collect();
 
@@ -76,6 +72,7 @@ pub fn report<D: Device>(m: &Monitor<D>, processes: Option<u32>) -> proto::Repor
             name: n.sample.name.clone(),
             is_loopback: n.sample.is_loopback,
             is_virtual: n.sample.is_virtual,
+            speed_mbps: n.sample.speed_mbps,
             rx_bps: bps(n.rx_rate),
             tx_bps: bps(n.tx_rate),
         })
@@ -94,10 +91,10 @@ pub fn report<D: Device>(m: &Monitor<D>, processes: Option<u32>) -> proto::Repor
                 motion::GpuVendor::Unknown => proto::GpuVendor::Unknown,
             },
             suspended: g.suspended,
-            utilization: g.utilization.map(r1),
+            utilization: g.utilization.map(round1),
             memory_used: g.memory_used,
             memory_total: g.memory_total,
-            temperature: g.temperature.map(r1),
+            temperature: g.temperature.map(round1),
             power_mw: g.power_mw,
         })
         .collect();
@@ -147,7 +144,7 @@ fn process_list<D: Device>(m: &Monitor<D>, limit: u32) -> Vec<proto::ProcessMetr
                 },
                 uid: p.uid,
                 threads: p.threads,
-                cpu_percent: r1(v.cpu_percent.unwrap_or(0.0)),
+                cpu_percent: round1(v.cpu_percent.unwrap_or(0.0)),
                 memory_rss: p.memory_rss,
                 io_read_bps: v.io_read_rate.map(|r| r.round() as u64),
                 io_write_bps: v.io_write_rate.map(|r| r.round() as u64),
@@ -157,27 +154,62 @@ fn process_list<D: Device>(m: &Monitor<D>, limit: u32) -> Vec<proto::ProcessMetr
 }
 
 /// 上报给 server 的本机地址：排除 loopback、链路本地、未指定地址与虚拟网卡（docker0、veth 等），
-/// IPv4 在前，同族内保持网卡顺序。
+/// IPv4 在前，同族内保持网卡顺序并保序去重。
 pub fn local_ips<D: Device>(m: &Monitor<D>) -> Vec<String> {
     let virtual_ifaces: Vec<&str> = m
         .networks()
         .filter(|n| n.sample.is_virtual || n.sample.is_loopback)
         .map(|n| n.sample.name.as_str())
         .collect();
-    let mut addrs: Vec<std::net::IpAddr> = motion::interface_addresses()
-        .into_iter()
-        .filter(|a| !virtual_ifaces.contains(&a.interface.as_str()))
-        .map(|a| a.addr)
-        .filter(|ip| {
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && match ip {
-                    std::net::IpAddr::V4(v4) => !v4.is_link_local(),
-                    std::net::IpAddr::V6(v6) => !v6.is_unicast_link_local(),
-                }
-        })
-        .collect();
-    addrs.sort_by_key(|ip| ip.is_ipv6());
-    addrs.dedup();
-    addrs.into_iter().map(|ip| ip.to_string()).collect()
+    filter_local_ips(&m.interface_addresses(), &virtual_ifaces)
+}
+
+fn filter_local_ips(addrs: &[InterfaceAddr], virtual_ifaces: &[&str]) -> Vec<String> {
+    let mut filtered: Vec<std::net::IpAddr> = Vec::new();
+    for a in addrs {
+        // Linux 别名接口（如 docker0:1）按主接口名匹配。
+        let base_iface = a.interface.split(':').next().unwrap_or(&a.interface);
+        if virtual_ifaces.contains(&base_iface) {
+            continue;
+        }
+        let ip = a.addr;
+        let ok = !ip.is_loopback()
+            && !ip.is_unspecified()
+            && match ip {
+                std::net::IpAddr::V4(v4) => !v4.is_link_local(),
+                std::net::IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+            };
+        if ok && !filtered.contains(&ip) {
+            filtered.push(ip);
+        }
+    }
+    filtered.sort_by_key(|ip| ip.is_ipv6());
+    filtered.into_iter().map(|ip| ip.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_local_ips_dedups_non_adjacent_and_filters_alias_virtual() {
+        let mk = |iface: &str, ip: &str| InterfaceAddr {
+            interface: iface.into(),
+            addr: ip.parse().unwrap(),
+        };
+        let addrs = [
+            mk("lo", "127.0.0.1"),
+            mk("docker0:1", "172.17.0.1"),
+            mk("eth0", "2001:db8::1"),
+            mk("eth0", "10.0.0.1"),
+            mk("eth1", "10.0.0.2"),
+            mk("eth2", "10.0.0.1"), // 非相邻重复
+            mk("eth0", "fe80::1"),
+            mk("eth0", "169.254.1.1"),
+        ];
+        assert_eq!(
+            filter_local_ips(&addrs, &["lo", "docker0"]),
+            ["10.0.0.1", "10.0.0.2", "2001:db8::1"]
+        );
+    }
 }

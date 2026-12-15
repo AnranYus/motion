@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use tokio::sync::watch;
+
 use super::{random_token, token_hash};
 use crate::clock::now_ms;
 use crate::db::{Db, SessionRecord};
@@ -17,6 +19,8 @@ struct SessionEntry {
 pub struct SessionStore {
     db: Arc<Db>,
     entries: RwLock<HashMap<String, SessionEntry>>,
+    /// 每次删除或清理过期会话时递增，供活跃 SSE 连接即时感知会话失效。
+    revocations: watch::Sender<u64>,
 }
 
 impl SessionStore {
@@ -36,7 +40,12 @@ impl SessionStore {
         Self {
             db,
             entries: RwLock::new(entries),
+            revocations: watch::channel(0).0,
         }
+    }
+
+    pub fn subscribe_revocations(&self) -> watch::Receiver<u64> {
+        self.revocations.subscribe()
     }
 
     /// 创建会话，返回写入 Cookie 的明文令牌；服务端只保存其 SHA-256。
@@ -71,16 +80,21 @@ impl SessionStore {
     pub fn delete(&self, hash: &str) {
         if self.entries.write().unwrap().remove(hash).is_some() {
             self.db.delete_session(hash.to_owned());
+            self.revocations.send_modify(|v| *v = v.wrapping_add(1));
         }
     }
 
     /// 清理内存中的过期会话（数据库中的由后台维护任务清理）。
     pub fn gc(&self) {
         let now = now_ms();
-        self.entries
-            .write()
-            .unwrap()
-            .retain(|_, s| s.expires_ms > now);
+        let mut entries = self.entries.write().unwrap();
+        let before = entries.len();
+        entries.retain(|_, s| s.expires_ms > now);
+        let removed = entries.len() < before;
+        drop(entries);
+        if removed {
+            self.revocations.send_modify(|v| *v = v.wrapping_add(1));
+        }
     }
 }
 

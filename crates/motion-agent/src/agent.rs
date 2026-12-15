@@ -3,23 +3,38 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use motion_proto::{AgentConfig, Hello, HelloAck, Report};
+use motion_proto::{AgentConfig, Hello, HelloAck, Report, VersionedConfig};
 
 use crate::client::{SendError, Transport};
 
-/// 与 server 握手之前使用的保守配置。
-const BOOT_CONFIG: AgentConfig = AgentConfig {
-    report_interval_ms: 5_000,
-    process_interval_ms: 0,
-    process_limit: 0,
-};
 const MIN_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-macro_rules! log_info {
-    ($($t:tt)*) => {
-        eprintln!("[motion-agent] {}", format_args!($($t)*))
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    Retry,
+    Unauthorized,
+    UnknownAgent,
+    Rejected,
+}
+
+impl From<&SendError> for FailureKind {
+    fn from(e: &SendError) -> Self {
+        match e {
+            SendError::Retry(_) => Self::Retry,
+            SendError::Unauthorized => Self::Unauthorized,
+            SendError::UnknownAgent => Self::UnknownAgent,
+            SendError::Rejected(_) => Self::Rejected,
+        }
+    }
+}
+
+/// 进程采样调度状态机：显式区分冷启动预热与稳态周期，避免回拨 Instant 造成开机初期下溢。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcSchedule {
+    Idle,
+    Warmup(Instant),
+    Ready(Instant),
 }
 
 pub struct Agent<T: Transport> {
@@ -30,17 +45,16 @@ pub struct Agent<T: Transport> {
     buffer: usize,
 
     registered: bool,
-    config: AgentConfig,
-    config_version: u64,
-    /// server 时钟 - 本地时钟。
-    clock_offset_ms: i64,
+    config: VersionedConfig,
+    /// `Some(server_ms - local_ms)` 表示已完成首次握手时钟校准；`None` 表示尚未校准。
+    clock_offset_ms: Option<i64>,
     seq: u64,
     pending: VecDeque<Report>,
     next_attempt: Instant,
     backoff: Duration,
-    /// 当前是否处于连续失败中（只在状态变化时打印日志）。
-    failing: bool,
-    last_processes: Option<Instant>,
+    /// 最近一次失败类别（状态变化或错误类别切换时打印日志）。
+    last_failure: Option<FailureKind>,
+    proc_schedule: ProcSchedule,
 }
 
 fn now_ms() -> i64 {
@@ -59,24 +73,26 @@ impl<T: Transport> Agent<T> {
             verbose,
             buffer: buffer.max(1),
             registered: false,
-            config: BOOT_CONFIG,
-            config_version: 0,
-            clock_offset_ms: 0,
+            config: VersionedConfig {
+                version: 0,
+                config: AgentConfig::DEFAULT,
+            },
+            clock_offset_ms: None,
             seq: 0,
             pending: VecDeque::new(),
             next_attempt: Instant::now(),
             backoff: Duration::from_secs(1),
-            failing: false,
-            last_processes: None,
+            last_failure: None,
+            proc_schedule: ProcSchedule::Idle,
         }
     }
 
     pub fn config(&self) -> AgentConfig {
-        self.config
+        self.config.config
     }
 
     pub fn interval(&self) -> Duration {
-        Duration::from_millis(self.config.report_interval_ms as u64).max(MIN_INTERVAL)
+        Duration::from_millis(self.config.config.report_interval_ms as u64).max(MIN_INTERVAL)
     }
 
     /// 更新本机网卡地址；若发生变化则标记重新注册。
@@ -92,15 +108,19 @@ impl<T: Transport> Agent<T> {
     fn apply_hello(&mut self, ack: HelloAck, sent_ms: i64) {
         // 假设往返对称，用请求中点估计本地时间。
         let mid = (sent_ms + now_ms()) / 2;
-        self.clock_offset_ms = ack.server_time_ms as i64 - mid;
-        self.config = ack.config.config;
-        self.config_version = ack.config.version;
+        let offset = ack.server_time_ms as i64 - mid;
+        // 首次拿到服务端时钟偏移时，回补校准此前未注册阶段缓冲的本地时间戳。
+        if self.clock_offset_ms.is_none() {
+            for r in &mut self.pending {
+                r.timestamp_ms = (r.timestamp_ms as i64 + offset).max(0) as u64;
+            }
+        }
+        self.clock_offset_ms = Some(offset);
+        self.config = ack.config;
         self.registered = true;
-        log_info!(
+        info!(
             "registered as {} (clock offset {} ms, report every {} ms)",
-            self.id,
-            self.clock_offset_ms,
-            self.config.report_interval_ms
+            self.id, offset, self.config.config.report_interval_ms
         );
     }
 
@@ -113,33 +133,57 @@ impl<T: Transport> Agent<T> {
 
     /// 决定本轮是否采集进程。返回 (是否刷新进程, 是否随本次上报发送)。
     ///
-    /// 距上次进程采样太久（或从未采样）时，本轮只刷新不发送：进程 CPU 占用率需要两次
-    /// 相邻采样才能算出，下一轮再发送，避免上报一组 0% 或跨度过长的平均值。
-    pub fn plan_processes(&mut self, now: Instant) -> (bool, bool) {
-        if self.config.process_interval_ms == 0 {
+    /// - 断线退避或存在未发积压期间不采集进程，避免白扫 `/proc` 与撑爆缓冲内存；
+    /// - 首次或距上次采样过久时先刷新一轮作为差分基准，下一轮再发送。
+    pub fn plan_processes(&mut self, deadline: Instant) -> (bool, bool) {
+        let every_ms = self.config.config.process_interval_ms;
+        if every_ms == 0 || self.last_failure.is_some() || !self.pending.is_empty() {
+            self.proc_schedule = ProcSchedule::Idle;
             return (false, false);
         }
-        let every = Duration::from_millis(self.config.process_interval_ms as u64);
-        let since = self
-            .last_processes
-            .map(|t| now.saturating_duration_since(t));
-        if since.is_some_and(|d| d < every) {
-            return (false, false);
+        let every = Duration::from_millis(every_ms as u64);
+        let max_stale = every * 2 + self.interval();
+        match self.proc_schedule {
+            ProcSchedule::Idle => {
+                self.proc_schedule = ProcSchedule::Warmup(deadline);
+                (true, false)
+            }
+            ProcSchedule::Warmup(t) => {
+                if deadline.saturating_duration_since(t) <= max_stale {
+                    self.proc_schedule = ProcSchedule::Ready(deadline);
+                    (true, true)
+                } else {
+                    self.proc_schedule = ProcSchedule::Warmup(deadline);
+                    (true, false)
+                }
+            }
+            ProcSchedule::Ready(t) => {
+                let since = deadline.saturating_duration_since(t);
+                if since < every {
+                    return (false, false);
+                }
+                if since <= max_stale {
+                    self.proc_schedule = ProcSchedule::Ready(deadline);
+                    (true, true)
+                } else {
+                    self.proc_schedule = ProcSchedule::Warmup(deadline);
+                    (true, false)
+                }
+            }
         }
-        let fresh = since.is_some_and(|d| d <= every * 2 + self.interval());
-        // 不新鲜时把上次采样时间回拨一个周期，让下一轮必定再次采样。
-        self.last_processes = Some(if fresh {
-            now
-        } else {
-            now.checked_sub(every).unwrap_or(now)
-        });
-        (true, fresh)
     }
 
     pub fn enqueue(&mut self, mut report: Report) {
         report.seq = self.seq;
         self.seq += 1;
-        report.timestamp_ms = (now_ms() + self.clock_offset_ms).max(0) as u64;
+        report.timestamp_ms = (now_ms() + self.clock_offset_ms.unwrap_or(0)).max(0) as u64;
+        // 队列中旧条目的进程列表已经过时，推入新条目时统一剥离，保证缓冲只保留指标。
+        for old in &mut self.pending {
+            old.processes = None;
+        }
+        if self.last_failure.is_some() {
+            report.processes = None;
+        }
         self.pending.push_back(report);
         while self.pending.len() > self.buffer {
             self.pending.pop_front();
@@ -147,22 +191,23 @@ impl<T: Transport> Agent<T> {
     }
 
     fn fail(&mut self, e: &SendError) {
-        if !self.failing {
-            log_info!("{e}; buffering reports and retrying with backoff");
-            self.failing = true;
+        let kind = FailureKind::from(e);
+        if self.last_failure != Some(kind) {
+            info!("{e}; buffering reports and retrying with backoff");
+            self.last_failure = Some(kind);
         }
         // 进程列表很大且很快过期，缓冲期间只保留指标。
         for r in &mut self.pending {
             r.processes = None;
         }
+        self.proc_schedule = ProcSchedule::Idle;
         self.next_attempt = Instant::now() + self.backoff;
         self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
     }
 
     fn succeed(&mut self) {
-        if self.failing {
-            log_info!("connection to server restored");
-            self.failing = false;
+        if self.last_failure.take().is_some() {
+            info!("connection to server restored");
         }
         self.backoff = Duration::from_secs(1);
     }
@@ -172,21 +217,22 @@ impl<T: Transport> Agent<T> {
         if Instant::now() < self.next_attempt {
             return;
         }
-        if !self.registered
-            && let Err(e) = self.register()
-        {
-            return self.fail(&e);
+        if !self.registered {
+            match self.register() {
+                Ok(()) => self.succeed(),
+                Err(e) => return self.fail(&e),
+            }
         }
         let mut rehello = false;
         while let Some(r) = self.pending.front_mut() {
             // 缓冲中的旧上报带的是旧版本号，统一改为当前版本，避免收到重复的配置。
-            r.config_version = self.config_version;
+            r.config_version = self.config.version;
             match self.transport.report(&self.id, r) {
                 Ok(ack) => {
                     self.succeed();
                     let r = self.pending.pop_front().unwrap();
                     if self.verbose {
-                        log_info!(
+                        info!(
                             "sent seq {} (cpu {:?}%, {} processes)",
                             r.seq,
                             r.cpu.as_ref().map(|c| c.usage),
@@ -194,14 +240,11 @@ impl<T: Transport> Agent<T> {
                         );
                     }
                     if let Some(c) = ack.config {
-                        log_info!(
+                        info!(
                             "config v{}: report every {} ms, processes every {} ms",
-                            c.version,
-                            c.config.report_interval_ms,
-                            c.config.process_interval_ms
+                            c.version, c.config.report_interval_ms, c.config.process_interval_ms
                         );
-                        self.config = c.config;
-                        self.config_version = c.version;
+                        self.config = c;
                     }
                 }
                 // server 重启或删除了本机：重新注册后重发，每轮最多一次。
@@ -213,7 +256,10 @@ impl<T: Transport> Agent<T> {
                     }
                 }
                 Err(SendError::Rejected(m)) => {
-                    log_info!("dropping report seq {}: {m}", r.seq);
+                    // server 已明确响应，链路恢复正常；仅丢弃本条畸形数据。
+                    let seq = r.seq;
+                    self.succeed();
+                    info!("dropping report seq {seq}: {m}");
                     self.pending.pop_front();
                 }
                 Err(e) => return self.fail(&e),
@@ -251,7 +297,7 @@ mod tests {
             self.hellos.pop_front().unwrap_or_else(|| {
                 Ok(HelloAck {
                     server_time_ms: now_ms() as u64,
-                    config: BOOT_CONFIG.versioned(),
+                    config: AgentConfig::DEFAULT.versioned(),
                 })
             })
         }
@@ -296,7 +342,7 @@ mod tests {
         assert_eq!(agent.transport.sent_reports.len(), 2);
         assert!(agent.pending.is_empty());
         assert_eq!(agent.config(), next_cfg.config);
-        assert_eq!(agent.config_version, next_cfg.version);
+        assert_eq!(agent.config.version, next_cfg.version);
     }
 
     #[test]
@@ -321,11 +367,56 @@ mod tests {
         assert_eq!(agent.pending.len(), 2);
         assert!(agent.pending.iter().all(|r| r.processes.is_none()));
 
+        // 退避期间不采集进程，且新入队也不保留进程。
+        agent.config.config.process_interval_ms = 5_000;
+        assert_eq!(agent.plan_processes(Instant::now()), (false, false));
+
         // 跳过退避时间再次 flush：seq=1 被拒绝丢弃，seq=2 成功发送。
         agent.next_attempt = Instant::now();
         agent.flush();
         assert!(agent.pending.is_empty());
-        assert!(!agent.failing);
+        assert!(agent.last_failure.is_none());
+    }
+
+    #[test]
+    fn calibrates_pre_registration_buffered_timestamps() {
+        let mut t = MockTransport::new();
+        // 首次握手失败，随后恢复且服务端时钟落后本地 10 分钟。
+        let skew_ms = -600_000i64;
+        t.hellos.push_back(Err(SendError::Retry("booting".into())));
+        t.hellos.push_back(Ok(HelloAck {
+            server_time_ms: (now_ms() + skew_ms).max(0) as u64,
+            config: AgentConfig::DEFAULT.versioned(),
+        }));
+
+        let mut agent = Agent::new("a1".into(), hello(), t, 10, false);
+        agent.flush(); // 失败，未注册
+        agent.enqueue(Report::default()); // 此时时间戳未校准
+        let raw_ts = agent.pending[0].timestamp_ms;
+
+        agent.next_attempt = Instant::now();
+        agent.flush(); // 注册成功并回补平移，随后发出
+        assert_eq!(agent.transport.sent_reports.len(), 1);
+        let sent_ts = agent.transport.sent_reports[0].timestamp_ms;
+        let diff = sent_ts as i64 - raw_ts as i64;
+        assert!(
+            (diff - skew_ms).abs() < 2_000,
+            "expected pre-reg timestamp shifted by ~{skew_ms}ms, got {diff}ms"
+        );
+    }
+
+    #[test]
+    fn failure_kind_tracks_transitions_including_unauthorized() {
+        let mut t = MockTransport::new();
+        t.hellos.push_back(Err(SendError::Retry("down".into())));
+        t.hellos.push_back(Err(SendError::Unauthorized));
+
+        let mut agent = Agent::new("a1".into(), hello(), t, 10, false);
+        agent.flush();
+        assert_eq!(agent.last_failure, Some(FailureKind::Retry));
+        agent.next_attempt = Instant::now();
+        agent.flush();
+        assert_eq!(agent.last_failure, Some(FailureKind::Unauthorized));
     }
 
     #[test]
@@ -335,7 +426,7 @@ mod tests {
         // 默认不采集进程
         assert_eq!(agent.plan_processes(t0), (false, false));
 
-        agent.config.process_interval_ms = 5_000;
+        agent.config.config.process_interval_ms = 5_000;
         // 首次采集只刷新作为差分基准，不发送
         assert_eq!(agent.plan_processes(t0), (true, false));
         // 下一轮（5 秒后）发送
@@ -347,6 +438,16 @@ mod tests {
         assert_eq!(
             agent.plan_processes(t0 + Duration::from_secs(7)),
             (false, false)
+        );
+        // 间隔到达再次发送
+        assert_eq!(
+            agent.plan_processes(t0 + Duration::from_secs(10)),
+            (true, true)
+        );
+        // 长时间休眠后重新预热
+        assert_eq!(
+            agent.plan_processes(t0 + Duration::from_secs(600)),
+            (true, false)
         );
     }
 }

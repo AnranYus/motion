@@ -90,6 +90,9 @@ pub struct NetworkMetrics {
     pub is_loopback: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_virtual: bool,
+    /// 网卡物理链路速率（Mbps），虚拟网卡或驱动未暴露时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u32>,
     pub rx_bps: u64,
     pub tx_bps: u64,
 }
@@ -171,6 +174,10 @@ pub struct Totals {
     pub disk: Option<f32>,
     pub disk_used: Option<u64>,
     pub disk_total: Option<u64>,
+    /// 最繁忙的物理硬盘 I/O 利用率（0–100）。
+    pub disk_io: Option<f32>,
+    /// 最繁忙的物理网卡带宽利用率（0–100）。
+    pub network: Option<f32>,
     pub gpu: Option<f32>,
     /// 物理网卡合计（不含 loopback 与虚拟接口）。
     pub rx_bps: u64,
@@ -181,12 +188,28 @@ pub struct Totals {
 }
 
 impl Totals {
-    /// 压力 = CPU 与内存占用率中较高的那个。
+    /// 综合压力（0–100）：`0.5 × 加权均值 + 0.5 × 单项最高值`。
+    ///
+    /// 权重：CPU 35%、内存 25%、磁盘 I/O 20%、网络 20%；缺失维度按剩余权重重归一化。
+    /// 既避免常驻内存占用锁死压力墙，也让任意单维打满清晰凸显。
     pub fn pressure(&self) -> Option<f32> {
-        match (self.cpu, self.memory) {
-            (Some(c), Some(m)) => Some(c.max(m)),
-            (a, b) => a.or(b),
+        let mut w_sum = 0.0f32;
+        let mut v_sum = 0.0f32;
+        let mut peak = 0.0f32;
+        for (val, w) in [
+            (self.cpu, 0.35),
+            (self.memory, 0.25),
+            (self.disk_io, 0.20),
+            (self.network, 0.20),
+        ] {
+            if let Some(v) = val.filter(|v| v.is_finite()) {
+                let v = v.clamp(0.0, 100.0);
+                w_sum += w;
+                v_sum += v * w;
+                peak = peak.max(v);
+            }
         }
+        (w_sum > 0.0).then(|| (0.5 * (v_sum / w_sum) + 0.5 * peak).clamp(0.0, 100.0))
     }
 }
 

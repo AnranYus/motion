@@ -1,7 +1,5 @@
 //! 查询接口、SSE 事件与公开字段裁剪（前端 → server）。
 
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 
 use crate::ingest::Report;
@@ -31,6 +29,9 @@ pub struct Session {
     pub email: Option<String>,
     /// server 是否配置了 OAuth 登录（未配置时前端不显示登录入口）。
     pub login_available: bool,
+    /// agent 上报令牌（`--agent-token`）。仅管理员可见，服务端未配置时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token: Option<String>,
 }
 
 /// 告警阈值（百分比）。
@@ -229,12 +230,12 @@ pub struct AgentDetail {
     pub remote_addr: Option<String>,
     /// 最近一次完整上报（每张网卡等原始明细；不含进程）。仅管理员可见。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub report: Option<Arc<Report>>,
+    pub report: Option<Report>,
 }
 
 /// `GET /api/v1/wall`：压力墙。每台主机一行，过去 `buckets × bucket_ms`（默认 24 小时 × 15 分钟）。
 ///
-/// 压力 = CPU 与内存占用率中较高的那个。磁盘变化慢、GPU 跑满是常态，都不计入。
+/// 压力由 CPU、内存、磁盘 I/O 与网络按混合模型综合计算（见 [`Totals::pressure`]）；GPU 跑满是常态，不计入。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Wall {
     /// 第一格的起点。第 i 格覆盖 `[start_ms + i*bucket_ms, start_ms + (i+1)*bucket_ms)`，最后一格包含「现在」。
@@ -264,7 +265,7 @@ pub struct WallRow {
 pub struct ProcessList {
     /// 进程列表的采集时刻；尚未收到过进程数据时为 `None`。
     pub timestamp_ms: Option<u64>,
-    pub processes: Arc<Vec<ProcessMetrics>>,
+    pub processes: Vec<ProcessMetrics>,
 }
 
 /// `GET /api/v1/agents/{id}/metrics`：列式时间序列，便于前端直接喂给图表。
@@ -290,22 +291,33 @@ pub struct MetricSeries {
 // 公开裁剪：去掉仅管理员可见的字段
 // ---------------------------------------------------------------------------
 
-impl AgentSummary {
-    pub fn redact(&mut self) {
+/// 公开视图脱敏接口：清除仅管理员可见的字段。
+pub trait Redact {
+    fn redact(&mut self);
+}
+
+impl Redact for SystemInfo {
+    fn redact(&mut self) {
+        self.kernel_version.clear();
+    }
+}
+
+impl Redact for AgentSummary {
+    fn redact(&mut self) {
         self.ip = None;
     }
 }
 
-impl Overview {
-    pub fn redact(&mut self) {
-        self.agents.iter_mut().for_each(AgentSummary::redact);
+impl Redact for Overview {
+    fn redact(&mut self) {
+        self.agents.iter_mut().for_each(Redact::redact);
     }
 }
 
-impl AgentDetail {
-    pub fn redact(&mut self) {
+impl Redact for AgentDetail {
+    fn redact(&mut self) {
         self.summary.redact();
-        self.system.kernel_version.clear();
+        self.system.redact();
         self.agent_version = None;
         self.ips.clear();
         self.remote_addr = None;
@@ -313,8 +325,8 @@ impl AgentDetail {
     }
 }
 
-impl Health {
-    pub fn redact(&mut self) {
+impl Redact for Health {
+    fn redact(&mut self) {
         self.version = None;
         self.uptime_s = None;
         self.agents = None;
@@ -361,7 +373,7 @@ mod tests {
             agent_version: Some("0.1.0".into()),
             ips: vec!["10.0.0.1".into()],
             remote_addr: Some("10.0.0.1".into()),
-            report: Some(Arc::new(Report::default())),
+            report: Some(Report::default()),
         };
 
         let json = serde_json::to_string(&detail).unwrap();
