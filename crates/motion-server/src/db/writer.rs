@@ -1,6 +1,7 @@
 //! 后台写线程：批量事务提交与 5 分钟聚合 / 过期清理维护。
 
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -10,6 +11,14 @@ use crate::clock::now_ms;
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_BATCH: usize = 10_000;
+const MAX_COMMIT_RETRIES: u8 = 3;
+
+pub(super) struct WriteQueue {
+    pub items: VecDeque<Write>,
+    pub pending_points: usize,
+    pub flush_pending: bool,
+    pub closed: bool,
+}
 
 pub(super) enum Write {
     Agent(Box<AgentRecord>),
@@ -30,49 +39,79 @@ pub(super) enum Write {
     Flush(mpsc::Sender<()>),
 }
 
-pub(super) fn writer_loop(mut conn: Connection, rx: Receiver<Write>, retention: Retention) {
+pub(super) fn writer_loop(
+    mut conn: Connection,
+    queue: Arc<(Mutex<WriteQueue>, Condvar)>,
+    retention: Retention,
+) {
     let mut batch: Vec<Write> = Vec::with_capacity(1024);
     let mut last_flush = Instant::now();
     // 启动 10 秒后做第一次维护（不阻塞启动），之后每 5 分钟一次。
     let mut next_maintenance = Instant::now() + Duration::from_secs(10);
+    let mut retries = 0u8;
 
     loop {
-        let wait = FLUSH_INTERVAL.saturating_sub(last_flush.elapsed());
-        let closed = match rx.recv_timeout(wait) {
-            Ok(w) => {
-                batch.push(w);
-                // 把已到达的写请求一次取完。
-                while batch.len() < MAX_BATCH {
-                    match rx.try_recv() {
-                        Ok(w) => batch.push(w),
-                        Err(_) => break,
-                    }
-                }
-                false
+        let closed = {
+            let (lock, cvar) = &*queue;
+            let mut q = lock.lock().unwrap();
+            let wait = FLUSH_INTERVAL.saturating_sub(last_flush.elapsed());
+            if !q.closed
+                && !q.flush_pending
+                && batch.len() + q.items.len() < MAX_BATCH
+                && !wait.is_zero()
+            {
+                (q, _) = cvar.wait_timeout(q, wait).unwrap();
             }
-            Err(RecvTimeoutError::Timeout) => false,
-            Err(RecvTimeoutError::Disconnected) => true,
+            while batch.len() < MAX_BATCH {
+                let Some(w) = q.items.pop_front() else {
+                    break;
+                };
+                if matches!(w, Write::Point { .. }) {
+                    q.pending_points = q.pending_points.saturating_sub(1);
+                }
+                batch.push(w);
+            }
+            if q.items.is_empty() {
+                q.flush_pending = false;
+            }
+            q.closed && q.items.is_empty()
         };
 
         let has_flush = batch.iter().any(|w| matches!(w, Write::Flush(_)));
         if closed || has_flush || batch.len() >= MAX_BATCH || last_flush.elapsed() >= FLUSH_INTERVAL
         {
-            if !batch.is_empty()
-                && let Err(e) = commit(&mut conn, &mut batch)
-            {
-                tracing::error!("db commit failed: {e}");
+            if !batch.is_empty() {
+                match commit(&mut conn, &mut batch) {
+                    Ok(()) => retries = 0,
+                    Err(e) => {
+                        retries += 1;
+                        if retries >= MAX_COMMIT_RETRIES || closed {
+                            tracing::error!(
+                                "db commit failed ({retries} attempts), dropping {} writes: {e}",
+                                batch.len()
+                            );
+                            batch.clear();
+                            retries = 0;
+                        } else {
+                            tracing::warn!(
+                                "db commit failed (attempt {retries}), will retry {} writes: {e}",
+                                batch.len()
+                            );
+                        }
+                    }
+                }
             }
             last_flush = Instant::now();
         }
 
         if Instant::now() >= next_maintenance {
-            if let Err(e) = maintenance(&conn, retention, now_ms()) {
+            if let Err(e) = maintenance(&mut conn, retention, now_ms()) {
                 tracing::error!("db maintenance failed: {e}");
             }
             next_maintenance = Instant::now() + Duration::from_millis(ROLLUP_MS);
         }
 
-        if closed {
+        if closed && batch.is_empty() {
             return;
         }
     }
@@ -80,7 +119,6 @@ pub(super) fn writer_loop(mut conn: Connection, rx: Receiver<Write>, retention: 
 
 fn commit(conn: &mut Connection, batch: &mut Vec<Write>) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    let mut acks = Vec::new();
     {
         let mut upsert_agent = tx.prepare_cached(
             "INSERT INTO agents (key, id, agent_version, name, tags, ips, remote_addr, system,
@@ -99,10 +137,19 @@ fn commit(conn: &mut Connection, batch: &mut Vec<Write>) -> rusqlite::Result<()>
         let mut insert_outage = tx.prepare_cached(
             "INSERT OR REPLACE INTO outages (agent, start_ms, end_ms) VALUES (?1, ?2, ?3)",
         )?;
+        let mut del_agent = tx.prepare_cached("DELETE FROM agents WHERE key = ?1")?;
+        let mut del_raw = tx.prepare_cached("DELETE FROM metrics_raw WHERE agent = ?1")?;
+        let mut del_5m = tx.prepare_cached("DELETE FROM metrics_5m WHERE agent = ?1")?;
+        let mut del_outages = tx.prepare_cached("DELETE FROM outages WHERE agent = ?1")?;
+        let mut upsert_session = tx.prepare_cached(
+            "INSERT OR REPLACE INTO sessions (token_hash, email, created_ms, expires_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        let mut del_session = tx.prepare_cached("DELETE FROM sessions WHERE token_hash = ?1")?;
         // 每个 agent 在一批内只更新一次 last_seen。
         let mut seen: Vec<(i64, u64)> = Vec::new();
 
-        for w in batch.drain(..) {
+        for w in batch.iter() {
             match w {
                 Write::Agent(a) => {
                     upsert_agent.execute(params![
@@ -136,9 +183,9 @@ fn commit(conn: &mut Connection, batch: &mut Vec<Write>) -> rusqlite::Result<()>
                         p.disk_read as i64,
                         p.disk_write as i64,
                     ])?;
-                    match seen.iter_mut().find(|(a, _)| *a == agent) {
-                        Some(e) => e.1 = e.1.max(seen_ms),
-                        None => seen.push((agent, seen_ms)),
+                    match seen.iter_mut().find(|(a, _)| a == agent) {
+                        Some(e) => e.1 = e.1.max(*seen_ms),
+                        None => seen.push((*agent, *seen_ms)),
                     }
                 }
                 Write::Outage {
@@ -146,21 +193,17 @@ fn commit(conn: &mut Connection, batch: &mut Vec<Write>) -> rusqlite::Result<()>
                     start_ms,
                     end_ms,
                 } => {
-                    insert_outage.execute(params![agent, start_ms as i64, end_ms as i64])?;
+                    insert_outage.execute(params![agent, *start_ms as i64, *end_ms as i64])?;
                 }
                 Write::Delete(agent) => {
-                    seen.retain(|(a, _)| *a != agent);
-                    tx.execute("DELETE FROM agents WHERE key = ?1", [agent])?;
-                    for table in ["metrics_raw", "metrics_5m", "outages"] {
-                        tx.execute(&format!("DELETE FROM {table} WHERE agent = ?1"), [agent])?;
-                    }
+                    seen.retain(|(a, _)| a != agent);
+                    del_agent.execute([agent])?;
+                    del_raw.execute([agent])?;
+                    del_5m.execute([agent])?;
+                    del_outages.execute([agent])?;
                 }
                 Write::Session(r) => {
-                    tx.prepare_cached(
-                        "INSERT OR REPLACE INTO sessions (token_hash, email, created_ms, expires_ms)
-                         VALUES (?1, ?2, ?3, ?4)",
-                    )?
-                    .execute(params![
+                    upsert_session.execute(params![
                         r.token_hash,
                         r.email,
                         r.created_ms as i64,
@@ -168,10 +211,9 @@ fn commit(conn: &mut Connection, batch: &mut Vec<Write>) -> rusqlite::Result<()>
                     ])?;
                 }
                 Write::DeleteSession(h) => {
-                    tx.prepare_cached("DELETE FROM sessions WHERE token_hash = ?1")?
-                        .execute([h])?;
+                    del_session.execute([h])?;
                 }
-                Write::Flush(ack) => acks.push(ack),
+                Write::Flush(_) => {}
             }
         }
 
@@ -181,8 +223,11 @@ fn commit(conn: &mut Connection, batch: &mut Vec<Write>) -> rusqlite::Result<()>
         }
     }
     tx.commit()?;
-    for a in acks {
-        let _ = a.send(());
+    // 仅在事务提交成功后才清空批次并通知 Flush，瞬时失败不静默丢数据。
+    for w in batch.drain(..) {
+        if let Write::Flush(ack) = w {
+            let _ = ack.send(());
+        }
     }
     Ok(())
 }
@@ -191,7 +236,7 @@ fn commit(conn: &mut Connection, batch: &mut Vec<Write>) -> rusqlite::Result<()>
 ///
 /// 每次重算最近 1 小时的桶：agent 断线重连后补发的旧数据也能进入聚合。
 pub(crate) fn maintenance(
-    conn: &Connection,
+    conn: &mut Connection,
     retention: Retention,
     now_ms: u64,
 ) -> rusqlite::Result<()> {
@@ -205,45 +250,46 @@ pub(crate) fn maintenance(
     // 只聚合已经结束的桶。
     let to = (now_ms / ROLLUP_MS) * ROLLUP_MS;
 
-    let raw_cutoff = now_ms.saturating_sub(retention.raw.as_millis() as u64) as i64;
+    // 原始数据清理边界向下对齐到 5 分钟桶边界，确保绝不截断半个桶而污染后续重算。
+    let raw_cutoff =
+        ((now_ms.saturating_sub(retention.raw.as_millis() as u64)) / ROLLUP_MS * ROLLUP_MS) as i64;
     let rollup_cutoff = now_ms.saturating_sub(retention.rollup.as_millis() as u64) as i64;
 
-    // 逐个 agent 执行：每条语句都是主键 (agent, t) 上的范围扫描，而不是全表扫描。
-    let agents: Vec<i64> = conn
-        .prepare_cached("SELECT key FROM agents")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut rollup = conn.prepare_cached(
-        "INSERT OR REPLACE INTO metrics_5m
-         SELECT agent, (t / ?4) * ?4, avg(cpu), avg(gpu), avg(mem), avg(swap), avg(pressure), max(pressure),
-                avg(net_rx), avg(net_tx), avg(disk_r), avg(disk_w)
-         FROM metrics_raw WHERE agent = ?1 AND t >= ?2 AND t < ?3
-         GROUP BY t / ?4",
-    )?;
-    let mut prune_raw =
-        conn.prepare_cached("DELETE FROM metrics_raw WHERE agent = ?1 AND t < ?2")?;
-    let mut prune_5m = conn.prepare_cached("DELETE FROM metrics_5m WHERE agent = ?1 AND t < ?2")?;
-    let mut prune_outages =
-        conn.prepare_cached("DELETE FROM outages WHERE agent = ?1 AND end_ms < ?2")?;
-    conn.execute_batch("BEGIN")?;
-    let result = (|| {
+    let tx = conn.transaction()?;
+    {
+        // 逐个 agent 执行：每条语句都是主键 (agent, t) 上的范围扫描，而不是全表扫描。
+        let agents: Vec<i64> = tx
+            .prepare_cached("SELECT key FROM agents")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut rollup = tx.prepare_cached(
+            "INSERT OR REPLACE INTO metrics_5m
+             SELECT agent, (t / ?4) * ?4, avg(cpu), avg(gpu), avg(mem), avg(swap), avg(pressure), max(pressure),
+                    avg(net_rx), avg(net_tx), avg(disk_r), avg(disk_w)
+             FROM metrics_raw WHERE agent = ?1 AND t >= ?2 AND t < ?3
+             GROUP BY t / ?4",
+        )?;
+        let mut prune_raw =
+            tx.prepare_cached("DELETE FROM metrics_raw WHERE agent = ?1 AND t < ?2")?;
+        let mut prune_5m =
+            tx.prepare_cached("DELETE FROM metrics_5m WHERE agent = ?1 AND t < ?2")?;
+        let mut prune_outages =
+            tx.prepare_cached("DELETE FROM outages WHERE agent = ?1 AND end_ms < ?2")?;
         for &a in &agents {
             rollup.execute(params![a, from as i64, to as i64, ROLLUP_MS as i64])?;
             prune_raw.execute(params![a, raw_cutoff])?;
             prune_5m.execute(params![a, rollup_cutoff])?;
             prune_outages.execute(params![a, rollup_cutoff])?;
         }
-        conn.execute(
+        tx.execute(
             "DELETE FROM sessions WHERE expires_ms < ?1",
             [now_ms as i64],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO meta (key, value) VALUES ('rollup_wm', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [to as i64],
         )?;
-        Ok(())
-    })();
-    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-    result
+    }
+    tx.commit()
 }

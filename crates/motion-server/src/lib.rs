@@ -56,7 +56,9 @@ pub fn spawn_background_tasks(state: Arc<AppState>) {
     });
 
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        // 延迟 5 分钟后再执行首次过期清理，避免服务停机重启后瞬间删掉尚未重连的历史主机。
+        let period = Duration::from_secs(300);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         let mut shutdown = state.shutdown.subscribe();
         loop {
             tokio::select! {

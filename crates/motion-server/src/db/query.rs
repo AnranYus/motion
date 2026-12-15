@@ -3,7 +3,48 @@
 use motion_proto::MetricSeries;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{Retention, WallData};
+use super::{ROLLUP_MS, Retention, WallData};
+
+const BOUNDS_SQL: &str = "
+    SELECT min(t_min), max(t_max) FROM (
+        SELECT min(t) AS t_min, max(t) AS t_max
+        FROM metrics_5m WHERE agent = ?1 AND t >= ?2 AND t < ?3
+        UNION ALL
+        SELECT min(t) AS t_min, max(t) AS t_max
+        FROM metrics_raw WHERE agent = ?1 AND t >= max(?2, ?3)
+    )";
+
+/// 细粒度降采样（桶宽 < 5m）：直接拼接已聚合历史与原始点，保留最近 48 小时的 5 秒分辨率。
+const METRICS_FINE_SQL: &str = "
+    WITH pts AS (
+        SELECT t, cpu, gpu, mem, swap, net_rx, net_tx, disk_r, disk_w
+        FROM metrics_5m WHERE agent = ?1 AND t >= ?2 AND t < ?3
+        UNION ALL
+        SELECT t, cpu, gpu, mem, swap, net_rx, net_tx, disk_r, disk_w
+        FROM metrics_raw WHERE agent = ?1 AND t >= max(?2, ?3)
+    )
+    SELECT max(t), avg(cpu), avg(gpu), avg(mem), avg(swap),
+           avg(net_rx), avg(net_tx), avg(disk_r), avg(disk_w)
+    FROM pts GROUP BY (t - ?4) / ?5 ORDER BY 1";
+
+/// 粗粒度降采样（桶宽 >= 5m）：先将原始表按 5 分钟预聚合后再与 5 分钟表合并，避免 5m/5s 权重失真。
+const METRICS_COARSE_SQL: &str = "
+    WITH raw_5m AS (
+        SELECT max(t) AS t, avg(cpu) AS cpu, avg(gpu) AS gpu, avg(mem) AS mem,
+               avg(swap) AS swap, avg(net_rx) AS net_rx, avg(net_tx) AS net_tx,
+               avg(disk_r) AS disk_r, avg(disk_w) AS disk_w
+        FROM metrics_raw WHERE agent = ?1 AND t >= max(?2, ?3)
+        GROUP BY t / ?6
+    ),
+    pts AS (
+        SELECT t, cpu, gpu, mem, swap, net_rx, net_tx, disk_r, disk_w
+        FROM metrics_5m WHERE agent = ?1 AND t >= ?2 AND t < ?3
+        UNION ALL
+        SELECT t, cpu, gpu, mem, swap, net_rx, net_tx, disk_r, disk_w FROM raw_5m
+    )
+    SELECT max(t), avg(cpu), avg(gpu), avg(mem), avg(swap),
+           avg(net_rx), avg(net_tx), avg(disk_r), avg(disk_w)
+    FROM pts GROUP BY (t - ?4) / ?5 ORDER BY 1";
 
 /// 查询时间序列，按 `max_points` 个等宽时间桶求平均。
 ///
@@ -17,54 +58,64 @@ pub(super) fn query_metrics(
     now_ms: u64,
     max_points: usize,
 ) -> rusqlite::Result<MetricSeries> {
-    const POINTS: &str = "
-        WITH pts AS (
-            SELECT t, cpu, gpu, mem, swap, net_rx, net_tx, disk_r, disk_w
-            FROM metrics_5m WHERE agent = ?1 AND t >= ?2 AND t < ?3
-            UNION ALL
-            SELECT t, cpu, gpu, mem, swap, net_rx, net_tx, disk_r, disk_w
-            FROM metrics_raw WHERE agent = ?1 AND t >= max(?2, ?3)
-        )";
-    let raw_cutoff = now_ms.saturating_sub(retention.raw.as_millis() as u64) as i64;
-    let since = since_ms as i64;
+    // 对齐到 5 分钟桶边界，与 maintenance() 的清理边界完全一致，避免边界桶重复计数。
+    let raw_cutoff =
+        ((now_ms.saturating_sub(retention.raw.as_millis() as u64)) / ROLLUP_MS * ROLLUP_MS) as i64;
+    let since = since_ms.min(i64::MAX as u64) as i64;
 
-    // 从实际存在的第一个点开始划分桶，避免 since_ms=0 时桶宽按 1970 年起算。
-    let first: Option<i64> = conn
-        .prepare_cached(&format!("{POINTS} SELECT min(t) FROM pts"))?
-        .query_row(params![agent, since, raw_cutoff], |r| r.get(0))?;
-    let Some(start) = first else {
+    // 一次主键索引极值查询同时拿到首尾时间戳，兼顾 since_ms=0 与 agent 时钟超前场景。
+    let (first, last): (Option<i64>, Option<i64>) = conn
+        .prepare_cached(BOUNDS_SQL)?
+        .query_row(params![agent, since, raw_cutoff], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let (Some(start), Some(end)) = (first, last) else {
         return Ok(MetricSeries::default());
     };
-    let span = now_ms.saturating_sub(start as u64).max(1);
-    let width = span.div_ceil(max_points.max(1) as u64).max(1) as i64;
+    let span = now_ms.max(end as u64).saturating_sub(start as u64).max(1);
+    let width = span.div_ceil(max_points.max(1) as u64).max(1);
 
-    let mut st = conn.prepare_cached(&format!(
-        "{POINTS}
-         SELECT max(t), avg(cpu), avg(gpu), avg(mem), avg(swap),
-                avg(net_rx), avg(net_tx), avg(disk_r), avg(disk_w)
-         FROM pts GROUP BY (t - ?4) / ?5 ORDER BY 1"
-    ))?;
-    let mut rows = st.query(params![agent, since, raw_cutoff, start, width])?;
     let mut s = MetricSeries::default();
-    while let Some(r) = rows.next()? {
-        s.t.push(r.get::<_, i64>(0)? as u64);
-        s.cpu.push(r.get::<_, Option<f64>>(1)?.map(|v| v as f32));
-        s.gpu.push(r.get::<_, Option<f64>>(2)?.map(|v| v as f32));
-        s.memory_used
-            .push(r.get::<_, Option<f64>>(3)?.map(|v| v as u64));
-        s.swap_used
-            .push(r.get::<_, Option<f64>>(4)?.map(|v| v as u64));
-        s.net_rx_bps.push(r.get::<_, f64>(5)? as u64);
-        s.net_tx_bps.push(r.get::<_, f64>(6)? as u64);
-        s.disk_read_bps.push(r.get::<_, f64>(7)? as u64);
-        s.disk_write_bps.push(r.get::<_, f64>(8)? as u64);
+    let collect = |mut rows: rusqlite::Rows<'_>, s: &mut MetricSeries| -> rusqlite::Result<()> {
+        while let Some(r) = rows.next()? {
+            s.t.push(r.get::<_, i64>(0)? as u64);
+            s.cpu.push(r.get::<_, Option<f64>>(1)?.map(|v| v as f32));
+            s.gpu.push(r.get::<_, Option<f64>>(2)?.map(|v| v as f32));
+            s.memory_used
+                .push(r.get::<_, Option<f64>>(3)?.map(|v| v as u64));
+            s.swap_used
+                .push(r.get::<_, Option<f64>>(4)?.map(|v| v as u64));
+            s.net_rx_bps.push(r.get::<_, f64>(5)? as u64);
+            s.net_tx_bps.push(r.get::<_, f64>(6)? as u64);
+            s.disk_read_bps.push(r.get::<_, f64>(7)? as u64);
+            s.disk_write_bps.push(r.get::<_, f64>(8)? as u64);
+        }
+        Ok(())
+    };
+
+    if width >= ROLLUP_MS {
+        let mut st = conn.prepare_cached(METRICS_COARSE_SQL)?;
+        let rows = st.query(params![
+            agent,
+            since,
+            raw_cutoff,
+            start,
+            width as i64,
+            ROLLUP_MS as i64
+        ])?;
+        collect(rows, &mut s)?;
+    } else {
+        let mut st = conn.prepare_cached(METRICS_FINE_SQL)?;
+        let rows = st.query(params![agent, since, raw_cutoff, start, width as i64])?;
+        collect(rows, &mut s)?;
     }
     Ok(s)
 }
 
 /// 压力墙数据：`agents` 中每台主机在 `[start, start + n*bucket)` 内每格的平均/峰值压力与离线时段。
 ///
-/// 已聚合的部分读 5 分钟表（3 行一格），尚未聚合的最近数据读原始表；每台主机一次主键范围查询。
+/// 已聚合的部分读 5 分钟表（3 行一格），尚未聚合的最近原始数据先按 5 分钟预聚合再合并，
+/// 避免单格内 5m 行与 5s 原始行以 1:1 权重拉偏平均值；每台主机一次主键范围查询。
 pub(super) fn query_wall(
     conn: &Connection,
     agents: &[i64],
@@ -79,12 +130,17 @@ pub(super) fn query_wall(
         .optional()?
         .unwrap_or(0);
     let mut cells = conn.prepare_cached(
-        "WITH pts AS (
+        "WITH raw_5m AS (
+            SELECT (t / ?5) * ?5 AS t, avg(pressure) AS p, max(pressure) AS pk
+            FROM metrics_raw
+            WHERE agent = ?1 AND t >= max(?2, ?3)
+            GROUP BY t / ?5
+         ),
+         pts AS (
             SELECT t, pressure AS p, pressure_max AS pk FROM metrics_5m
             WHERE agent = ?1 AND t >= ?2 AND t < ?3
             UNION ALL
-            SELECT t, pressure, pressure FROM metrics_raw
-            WHERE agent = ?1 AND t >= max(?2, ?3)
+            SELECT t, p, pk FROM raw_5m
          )
          SELECT (t - ?2) / ?4, avg(p), max(pk) FROM pts WHERE p IS NOT NULL GROUP BY 1",
     )?;
@@ -98,7 +154,13 @@ pub(super) fn query_wall(
             peak: vec![None; n],
             outages: Vec::new(),
         };
-        let mut rows = cells.query(params![agent, start_ms as i64, watermark, bucket_ms as i64])?;
+        let mut rows = cells.query(params![
+            agent,
+            start_ms as i64,
+            watermark,
+            bucket_ms as i64,
+            ROLLUP_MS as i64
+        ])?;
         while let Some(r) = rows.next()? {
             let i = r.get::<_, i64>(0)? as usize;
             if i < n {

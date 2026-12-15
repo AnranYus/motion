@@ -109,8 +109,8 @@
 
             <div class="empty" id="empty" hidden>
               <div class="dots" aria-hidden="true"><span style="--i: 0"></span><span style="--i: 1"></span><span style="--i: 2"></span></div>
-              <h2 id="emptyTitle">还没有探针上报</h2>
-              <p id="emptyText">在服务器上运行探针，几秒后这里就会出现它的卡片。</p>
+              <h2 id="emptyTitle"></h2>
+              <p id="emptyText"></p>
               <button class="btn" id="emptyConnect" hidden>查看接入方法</button>
             </div>
           </div>
@@ -176,6 +176,11 @@
 
         <!-- 接入说明 -->
         <div class="drawer__body" id="connectView" hidden>
+          <section class="connect__token" aria-labelledby="tokenTitle">
+            <h3 class="section-title" id="tokenTitle">上报令牌</h3>
+            <div class="code" id="tokenBox" hidden><pre id="agentToken"></pre><button data-copy="agentToken">复制</button></div>
+            <p id="tokenHint"></p>
+          </section>
           <ol class="steps">
             <li>
               <h3>把探针放到服务器上</h3>
@@ -184,7 +189,7 @@
             </li>
             <li>
               <h3>启动探针</h3>
-              <p>令牌对应服务端的 <code>--agent-token</code>，服务端未设置时可以省略。名称默认取主机名。</p>
+              <p id="runHint"></p>
               <div class="code"><pre id="cmdRun"></pre><button data-copy="cmdRun">复制</button></div>
             </li>
             <li>

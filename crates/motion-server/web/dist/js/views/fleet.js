@@ -1,10 +1,11 @@
 // 服务器列表区：工具栏（筛选、搜索、视图切换）+ 内容（卡片 / 列表 / 空状态）。
 
-import { $, $$, save } from "../util.js";
-import { state, counts, visibleServers } from "../state.js";
-import { renderGrid, tickCards, redrawSparks } from "./cards.js";
-import { renderTable } from "./table.js";
+import { $, $$, save, replay } from "../util.js";
+import { state, visibleServers } from "../state.js";
+import { renderGrid, tickCards, redrawSparks, pruneCards } from "./cards.js";
+import { renderTable, tickTable, pruneTable } from "./table.js";
 import { openConnect } from "./connect.js";
+import { tickDetail } from "./detail.js";
 
 export function renderFleet() {
   const loading = !state.ready.snapshot;
@@ -12,7 +13,7 @@ export function renderFleet() {
 
   // 筛选计数：总览到达前保留 index.html 里的占位块
   if (!loading) {
-    const c = counts();
+    const c = state.counts;
     for (const node of $$("[data-count]")) node.textContent = c[node.dataset.count];
   }
 
@@ -36,9 +37,18 @@ function renderContent() {
 
   $("#grid").hidden = state.view !== "grid" || isEmpty;
   $("#tableView").hidden = state.view !== "table" || isEmpty;
-  if (isEmpty) return;
-  if (state.view === "grid") renderGrid(list);
-  else renderTable(list);
+  if (isEmpty) {
+    pruneCards();
+    pruneTable();
+    return;
+  }
+  if (state.view === "grid") {
+    pruneTable();
+    renderGrid(list);
+  } else {
+    pruneCards();
+    renderTable(list);
+  }
 }
 
 // ---------- 切换内容的灰幕：与开幕同款，压缩到约 0.75s ----------
@@ -51,9 +61,7 @@ function wipe() {
   const w = $("#wipe");
   if (reduceMotion.matches || !state.ready.snapshot) return renderContent();
   clearTimeout(wipeTimer);
-  w.classList.remove("is-on");
-  void w.offsetWidth; // 连续点击时从头再播
-  w.classList.add("is-on");
+  replay(w, "is-on");
   wipeHold = true;
   wipeTimer = setTimeout(() => {
     wipeHold = false;
@@ -105,10 +113,15 @@ export function bindFleet() {
     moveSeg();
     requestAnimationFrame(() => ($(".seg").dataset.ready = ""));
   });
-  setInterval(tickCards, 1000);
+  setInterval(() => {
+    if (document.hidden) return;
+    if (state.view === "grid") tickCards();
+    else tickTable();
+    tickDetail();
+  }, 1000);
 }
 
 export function resizeFleet() {
-  redrawSparks();
+  if (state.view === "grid") redrawSparks();
   moveSeg();
 }

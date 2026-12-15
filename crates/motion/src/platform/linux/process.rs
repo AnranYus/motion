@@ -4,9 +4,10 @@
 //! - 用 openat 相对 /proc 目录 fd 打开 `<pid>/stat`，省去绝对路径解析；
 //! - 默认每个进程只读一个文件（stat），cmdline/uid/io 按需开启。
 
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::MetadataExt;
 
 use super::util::*;
@@ -14,12 +15,31 @@ use crate::device::{ProcessProbe, Sink};
 use crate::error::Result;
 use crate::model::{ProcessFields, ProcessSample, ProcessState};
 
-pub struct LinuxProcesses {
+struct ProcReader {
     proc_dir: File,
-    dents: Vec<u8>,
-    pids: Vec<u32>,
     path: Vec<u8>,
     buf: Vec<u8>,
+}
+
+impl ProcReader {
+    /// 打开 `/proc/<pid>/<leaf>` 并整读到 `self.buf`。
+    fn read(&mut self, pid: u32, leaf: &[u8]) -> io::Result<(File, usize)> {
+        self.path.clear();
+        let _ = write!(self.path, "{pid}/");
+        self.path.extend_from_slice(leaf);
+        self.path.push(0);
+        let cpath = CStr::from_bytes_with_nul(&self.path)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid proc path"))?;
+        let f = open_at(self.proc_dir.as_fd(), cpath)?;
+        let n = read_all_at(&f, &mut self.buf)?;
+        Ok((f, n))
+    }
+}
+
+pub struct LinuxProcesses {
+    reader: ProcReader,
+    dents: Vec<u8>,
+    pids: Vec<u32>,
     ns_per_tick: u64,
     page_size: u64,
 }
@@ -28,11 +48,13 @@ impl LinuxProcesses {
     pub fn open(page_size: u64) -> io::Result<Self> {
         let clk_tck = sysconf(libc::_SC_CLK_TCK).unwrap_or(100);
         Ok(Self {
-            proc_dir: File::open("/proc")?,
+            reader: ProcReader {
+                proc_dir: File::open("/proc")?,
+                path: Vec::with_capacity(32),
+                buf: vec![0; 1024],
+            },
             dents: vec![0; 32 * 1024],
             pids: Vec::with_capacity(512),
-            path: Vec::with_capacity(32),
-            buf: vec![0; 1024],
             ns_per_tick: 1_000_000_000 / clk_tck,
             page_size,
         })
@@ -40,7 +62,7 @@ impl LinuxProcesses {
 
     fn scan_pids(&mut self) -> io::Result<()> {
         self.pids.clear();
-        let fd = self.proc_dir.as_raw_fd();
+        let fd = self.reader.proc_dir.as_raw_fd();
         if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -78,49 +100,34 @@ impl LinuxProcesses {
             }
         }
     }
-
-    /// 打开 `/proc/<pid>/<leaf>` 并整读到 `self.buf`。
-    fn read(&mut self, pid: u32, leaf: &[u8]) -> io::Result<(File, usize)> {
-        self.path.clear();
-        let _ = write!(self.path, "{pid}/");
-        self.path.extend_from_slice(leaf);
-        self.path.push(0);
-        let f = open_at(self.proc_dir.as_raw_fd(), &self.path)?;
-        let n = read_all_at(&f, &mut self.buf)?;
-        Ok((f, n))
-    }
 }
 
 impl ProcessProbe for LinuxProcesses {
     fn sample(&mut self, fields: ProcessFields, out: &mut Sink<'_, ProcessSample>) -> Result<()> {
         self.scan_pids()?;
-        let pids = std::mem::take(&mut self.pids);
 
-        for &pid in &pids {
+        for &pid in &self.pids {
             // 进程可能在扫描后退出，任何读取失败都静默跳过。
-            let Ok((stat_file, n)) = self.read(pid, b"stat") else {
+            let Ok((stat_file, n)) = self.reader.read(pid, b"stat") else {
                 continue;
             };
             let p = out.push();
-            if !parse_stat(&self.buf[..n], p, self.ns_per_tick, self.page_size) {
+            if !parse_stat(&self.reader.buf[..n], p, self.ns_per_tick, self.page_size) {
                 out.pop();
                 continue;
             }
 
-            p.uid = if fields.contains(ProcessFields::USER) {
+            if fields.contains(ProcessFields::USER) {
                 // /proc/<pid> 下的文件属主即进程的有效 uid，对已打开的 fd 做 fstat 即可。
-                stat_file.metadata().ok().map(|m| m.uid())
-            } else {
-                None
-            };
+                p.uid = stat_file.metadata().ok().map(|m| m.uid());
+            }
             drop(stat_file);
 
-            p.cmdline.clear();
             if fields.contains(ProcessFields::CMDLINE)
-                && let Ok((_, n)) = self.read(pid, b"cmdline")
+                && let Ok((_, n)) = self.reader.read(pid, b"cmdline")
             {
                 // 参数以 NUL 分隔；去掉结尾 NUL 后替换为空格。内核线程的 cmdline 为空。
-                let raw = &mut self.buf[..n];
+                let raw = &mut self.reader.buf[..n];
                 let end = raw.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
                 for c in &mut raw[..end] {
                     if *c == 0 {
@@ -130,11 +137,10 @@ impl ProcessProbe for LinuxProcesses {
                 p.cmdline.push_str(&String::from_utf8_lossy(&raw[..end]));
             }
 
-            (p.io_read_bytes, p.io_write_bytes) = (None, None);
             if fields.contains(ProcessFields::IO)
-                && let Ok((_, n)) = self.read(pid, b"io")
+                && let Ok((_, n)) = self.reader.read(pid, b"io")
             {
-                for line in lines(&self.buf[..n]) {
+                for line in lines(&self.reader.buf[..n]) {
                     if let Some(v) = line.strip_prefix(b"read_bytes: ") {
                         p.io_read_bytes = Some(parse_u64(v));
                     } else if let Some(v) = line.strip_prefix(b"write_bytes: ") {
@@ -143,8 +149,6 @@ impl ProcessProbe for LinuxProcesses {
                 }
             }
         }
-
-        self.pids = pids;
         Ok(())
     }
 }

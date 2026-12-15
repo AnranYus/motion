@@ -31,13 +31,14 @@ use crate::store::{Store, StoreConfig};
 pub use error::{ApiError, ApiResult};
 
 pub struct AppState {
+    db: Arc<Db>,
     pub store: Store,
     pub sessions: SessionStore,
     pub agent_token: Option<String>,
     pub admin_token: Option<String>,
     pub oidc: Option<Oidc>,
     /// 部署在反向代理后面时，携带真实客户端地址的请求头（小写）。
-    /// 只有来自本机回环地址的连接才采信，防止直连时被伪造。
+    /// 只有来自本机回环地址（即反向代理）的连接才采信，防止直连时被伪造。
     pub client_ip_header: Option<header::HeaderName>,
     /// 置为 true 时所有 SSE 连接结束，优雅退出才不会被长连接卡住。
     pub shutdown: watch::Sender<bool>,
@@ -50,9 +51,10 @@ impl AppState {
         let n = agents.len();
         let db = Arc::new(db);
         let store = Store::from_db(cfg, db.clone(), agents);
-        let sessions = SessionStore::new(db, sessions);
+        let sessions = SessionStore::new(db.clone(), sessions);
         tracing::info!("loaded {n} agents from {}", db_path.display());
         Ok(Self {
+            db,
             store,
             sessions,
             agent_token: None,
@@ -64,12 +66,12 @@ impl AppState {
     }
 
     pub fn with_agent_token(mut self, token: Option<String>) -> Self {
-        self.agent_token = token;
+        self.agent_token = token.filter(|t| !t.is_empty());
         self
     }
 
     pub fn with_admin_token(mut self, token: Option<String>) -> Self {
-        self.admin_token = token;
+        self.admin_token = token.filter(|t| !t.is_empty());
         self
     }
 
@@ -83,9 +85,9 @@ impl AppState {
         self
     }
 
-    /// 优雅退出：结束所有后台写入并等待落盘。
+    /// 优雅退出：结束共享 SQLite 写线程并等待所有写入落盘。
     pub fn close(&self) {
-        self.store.close();
+        self.db.close();
     }
 }
 

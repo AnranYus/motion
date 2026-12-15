@@ -7,6 +7,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::device::Reset;
+
 flags! {
     /// 选择本轮要刷新的资源。不同资源可以用不同频率刷新（如 CPU 1s、进程 3s）。
     pub struct Refresh: u32 {
@@ -53,12 +55,15 @@ pub struct System {
 }
 
 impl System {
-    pub fn uptime(&self) -> Duration {
+    pub fn uptime(&self) -> Option<Duration> {
+        if self.boot_time_s == 0 {
+            return None;
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        Duration::from_secs(now.saturating_sub(self.boot_time_s))
+        Some(Duration::from_secs(now.saturating_sub(self.boot_time_s)))
     }
 }
 
@@ -100,12 +105,13 @@ impl CpuTimes {
     }
     /// 相对 `prev` 的占用率 0.0..=100.0；无变化时返回 0。
     pub fn usage_since(&self, prev: &CpuTimes) -> f32 {
-        // 部分内核上 iowait 会回退，用饱和减法避免溢出。
-        let total = self.total().saturating_sub(prev.total());
+        // 部分内核上 iowait 会回退；分别对 busy/idle/iowait 做饱和差分避免分母被压缩。
+        let busy = self.busy().saturating_sub(prev.busy());
+        let idle = self.idle.saturating_sub(prev.idle) + self.iowait.saturating_sub(prev.iowait);
+        let total = busy + idle;
         if total == 0 {
             return 0.0;
         }
-        let busy = self.busy().saturating_sub(prev.busy());
         (busy as f64 * 100.0 / total as f64).min(100.0) as f32
     }
 }
@@ -124,6 +130,19 @@ pub struct CpuSample {
     pub context_switches: u64,
     pub interrupts: u64,
     pub processes_running: u32,
+}
+
+impl Reset for CpuSample {
+    fn reset(&mut self) {
+        self.total = CpuTimes::default();
+        self.cores.clear();
+        self.frequency_mhz.clear();
+        self.temperature = None;
+        self.load_average = None;
+        self.context_switches = 0;
+        self.interrupts = 0;
+        self.processes_running = 0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +170,12 @@ impl MemorySample {
     }
 }
 
+impl Reset for MemorySample {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 硬盘
 // ---------------------------------------------------------------------------
@@ -175,6 +200,21 @@ pub struct DiskSample {
     pub busy_ms: u64,
 }
 
+impl Reset for DiskSample {
+    fn reset(&mut self) {
+        self.name.clear();
+        self.model.clear();
+        self.is_virtual = false;
+        self.total = 0;
+        self.used = 0;
+        self.read_bytes = 0;
+        self.write_bytes = 0;
+        self.read_ops = 0;
+        self.write_ops = 0;
+        self.busy_ms = 0;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 网络
 // ---------------------------------------------------------------------------
@@ -192,12 +232,29 @@ pub struct NetworkSample {
     pub is_loopback: bool,
     /// 无物理设备的接口（bridge/veth/tun 等）。
     pub is_virtual: bool,
+    /// 链路物理速率（Mbps），虚拟网卡或驱动未暴露时为 `None`。
+    pub speed_mbps: Option<u32>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_packets: u64,
     pub tx_packets: u64,
     pub rx_errors: u64,
     pub tx_errors: u64,
+}
+
+impl Reset for NetworkSample {
+    fn reset(&mut self) {
+        self.name.clear();
+        self.is_loopback = false;
+        self.is_virtual = false;
+        self.speed_mbps = None;
+        self.rx_bytes = 0;
+        self.tx_bytes = 0;
+        self.rx_packets = 0;
+        self.tx_packets = 0;
+        self.rx_errors = 0;
+        self.tx_errors = 0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +285,19 @@ pub struct GpuSample {
     /// GPU 处于 runtime suspend（如笔记本独显空闲断电）。此时为避免唤醒设备不做查询，
     /// 各指标为 `None`（`memory_total` 除外），可视为占用率 0、功耗接近 0。
     pub suspended: bool,
+}
+
+impl Reset for GpuSample {
+    fn reset(&mut self) {
+        self.name.clear();
+        self.vendor = GpuVendor::Unknown;
+        self.utilization = None;
+        self.memory_used = None;
+        self.memory_total = None;
+        self.temperature = None;
+        self.power_mw = None;
+        self.suspended = false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -274,5 +344,52 @@ pub struct ProcessSample {
 impl ProcessSample {
     pub fn cpu_time(&self) -> u64 {
         self.user_time + self.system_time
+    }
+}
+
+impl Reset for ProcessSample {
+    fn reset(&mut self) {
+        self.pid = 0;
+        self.ppid = 0;
+        self.name.clear();
+        self.cmdline.clear();
+        self.state = ProcessState::Unknown;
+        self.uid = None;
+        self.threads = 0;
+        self.user_time = 0;
+        self.system_time = 0;
+        self.start_time = 0;
+        self.memory_rss = 0;
+        self.memory_virtual = 0;
+        self.io_read_bytes = None;
+        self.io_write_bytes = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_usage_handles_iowait_regression() {
+        let prev = CpuTimes {
+            user: 100,
+            idle: 100,
+            iowait: 50,
+            ..Default::default()
+        };
+        let cur = CpuTimes {
+            user: 120,
+            idle: 180,
+            iowait: 10, // 回退 40
+            ..Default::default()
+        };
+        // busy delta = 20, idle delta = 80, total = 100 => 20%
+        assert!((cur.usage_since(&prev) - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn system_uptime_none_when_boot_time_unknown() {
+        assert!(System::default().uptime().is_none());
     }
 }

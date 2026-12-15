@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use rust_embed::{EmbeddedFile, RustEmbed};
 
 use crate::api::ApiError;
+use crate::auth::hex_lower;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
@@ -39,15 +40,19 @@ pub async fn serve(uri: Uri, headers: HeaderMap) -> Response {
     }
 }
 
+/// 匹配 `If-None-Match`：支持逗号列表、弱 ETag（`W/"..."`）与 `*`（兼容反向代理 gzip 改写）。
+fn etag_matches(req: &HeaderMap, etag: &str) -> bool {
+    req.get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+}
+
 fn file(path: &str, f: EmbeddedFile, req: &HeaderMap) -> Response {
     let hash = f.metadata.sha256_hash();
-    let etag = format!(
-        "\"{}\"",
-        hash[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
+    let etag = format!("\"{}\"", hex_lower(&hash[..8]));
     let cache = if path.starts_with("assets/") {
         "public, max-age=31536000, immutable"
     } else {
@@ -60,7 +65,7 @@ fn file(path: &str, f: EmbeddedFile, req: &HeaderMap) -> Response {
         h.insert(header::ETAG, v);
     }
 
-    if req.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+    if etag_matches(req, &etag) {
         return (StatusCode::NOT_MODIFIED, h).into_response();
     }
     if let Ok(v) = HeaderValue::from_str(f.metadata.mimetype()) {

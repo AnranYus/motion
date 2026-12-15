@@ -1,49 +1,52 @@
-// 抽屉外壳：打开 / 关闭、焦点归还。内容由 detail.js（主机详情）与 connect.js（接入说明）填充。
+// 抽屉外壳：打开 / 关闭、焦点归还。具体内容与清理逻辑由各视图（detail.js / connect.js）自己管理。
 
 import { $, $$ } from "../util.js";
 import { state } from "../state.js";
 
 let lastFocus = null;
+let focusTimer = null;
+let activeOnClose = null;
 
-// mode: "connect" 或主机 id
-export function openDrawer(mode) {
+// descriptor: { kind: "connect" } | { kind: "detail", id }
+export function openDrawer(descriptor, { onClose = null } = {}) {
   const drawer = $("#drawer");
   if (!drawer.hasAttribute("data-open")) lastFocus = document.activeElement;
-  state.drawer = mode;
+  else if (activeOnClose && activeOnClose !== onClose) activeOnClose();
+  clearTimeout(focusTimer);
+  activeOnClose = onClose;
+  state.drawer = descriptor;
+
+  const isHost = descriptor.kind === "detail";
   drawer.setAttribute("data-open", "");
   drawer.setAttribute("aria-hidden", "false");
-  $("#detailView").hidden = mode === "connect";
-  $("#connectView").hidden = mode !== "connect";
-  const isHost = mode !== "connect";
+  $("#detailView").hidden = !isHost;
+  $("#connectView").hidden = isHost;
   $("#drawerBeacon").hidden = !isHost;
   $("#drawerPill").hidden = !isHost;
-  setTimeout(() => $(".close", drawer).focus({ preventScroll: true }), 300);
+  if (!isHost) delete $("#drawerHead").dataset.status;
+
+  focusTimer = setTimeout(() => {
+    focusTimer = null;
+    if (state.drawer) $(".close", drawer)?.focus({ preventScroll: true });
+  }, 300);
 }
 
 export function closeDrawer() {
+  clearTimeout(focusTimer);
+  focusTimer = null;
   const drawer = $("#drawer");
   drawer.removeAttribute("data-open");
   drawer.setAttribute("aria-hidden", "true");
   state.drawer = null;
-  state.detail = null;
+  const cleanup = activeOnClose;
+  activeOnClose = null;
+  cleanup?.();
   lastFocus?.focus?.({ preventScroll: true });
 }
 
 export function bindDrawer() {
   for (const c of $$("[data-close]")) c.addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.drawer && !e.target.closest?.(".chart__plot")) closeDrawer();
-  });
-  // 代码块的复制按钮
-  document.addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-copy]");
-    if (!b) return;
-    try {
-      await navigator.clipboard.writeText($(`#${b.dataset.copy}`).textContent);
-      b.textContent = "已复制";
-    } catch {
-      b.textContent = "复制失败";
-    }
-    setTimeout(() => (b.textContent = "复制"), 1500);
+    if (e.key === "Escape" && state.drawer) closeDrawer();
   });
 }

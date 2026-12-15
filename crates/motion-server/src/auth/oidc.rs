@@ -77,23 +77,21 @@ fn trim_slash(s: &str) -> &str {
     s.trim_end_matches('/')
 }
 
-/// 只允许 https；本机回环地址（localhost / 127.0.0.1 / ::1）可以用 http，便于开发与测试。
-fn secure_url(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
+/// 只允许合法的 https URL；本机回环地址（localhost / 127.0.0.1 / ::1）可以用 http，便于开发与测试。
+fn secure_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
         return false;
     };
-    let host = rest.split(['/', '?']).next().unwrap_or("");
-    let host = host.rsplit_once(':').map_or(host, |(h, p)| {
-        if p.bytes().all(|c| c.is_ascii_digit()) {
-            h
-        } else {
-            host
-        }
-    });
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
+}
+
+fn http_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
 }
 
 impl Oidc {
@@ -101,20 +99,25 @@ impl Oidc {
         if !secure_url(&cfg.issuer) {
             return Err(format!("OIDC issuer must use https: {}", cfg.issuer));
         }
-        if !cfg.public_url.starts_with("http://") && !cfg.public_url.starts_with("https://") {
+        if !http_url(&cfg.public_url) {
             return Err(format!(
                 "--public-url must be an absolute http(s) URL: {}",
                 cfg.public_url
             ));
         }
+        cfg.admin_emails = cfg
+            .admin_emails
+            .into_iter()
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
         if cfg.admin_emails.is_empty() {
             return Err("OIDC login requires at least one --admin-email".into());
         }
-        cfg.admin_emails
-            .iter_mut()
-            .for_each(|e| *e = e.trim().to_lowercase());
+        // 禁止自动跟随重定向：防止 token_endpoint 被降级为 http 或将 client_secret/code 转发到第三方。
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("motion-server/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| e.to_string())?;
@@ -141,6 +144,10 @@ impl Oidc {
 
     pub fn session_ttl(&self) -> Duration {
         self.cfg.session_ttl
+    }
+
+    pub fn login_ttl(&self) -> Duration {
+        LOGIN_TTL
     }
 
     /// 读取提供方的 discovery 文档。成功后缓存；失败时下次登录再试，不影响 server 启动。
@@ -178,6 +185,12 @@ impl Oidc {
             return Err(format!(
                 "OIDC discovery issuer mismatch: {} != {}",
                 e.issuer, self.cfg.issuer
+            ));
+        }
+        if !http_url(&e.authorization) {
+            return Err(format!(
+                "OIDC authorization endpoint must be http(s): {}",
+                e.authorization
             ));
         }
         if !secure_url(&e.token) {
@@ -257,16 +270,22 @@ impl Oidc {
             .await
             .map_err(|e| LoginError::Failed(format!("token request failed: {e}")))?;
         let status = resp.status();
-        let body: Value = resp
-            .json()
+        let bytes = resp
+            .bytes()
             .await
-            .map_err(|e| LoginError::Failed(format!("token response is not JSON: {e}")))?;
+            .map_err(|e| LoginError::Failed(format!("token response read failed: {e}")))?;
+        let parsed: Result<Value, _> = serde_json::from_slice(&bytes);
         if !status.is_success() {
+            let detail = parsed
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(120).collect());
             return Err(LoginError::Failed(format!(
-                "token endpoint returned {status}: {}",
-                body["error"]
+                "token endpoint returned {status}: {detail}"
             )));
         }
+        let body =
+            parsed.map_err(|e| LoginError::Failed(format!("token response is not JSON: {e}")))?;
         let id_token = body["id_token"]
             .as_str()
             .ok_or_else(|| LoginError::Failed("token response has no id_token".into()))?;
@@ -288,7 +307,7 @@ impl Oidc {
 }
 
 /// 只允许站内路径，防止登录后被跳转到外部网站（开放重定向）。
-pub fn safe_return_to(path: &str) -> String {
+fn safe_return_to(path: &str) -> String {
     let ok = path.starts_with('/')
         && !path.starts_with("//")
         && !path.contains('\\')
@@ -323,7 +342,7 @@ fn validate_claims(
     }
     if c["exp"]
         .as_u64()
-        .is_none_or(|exp| exp + CLOCK_SKEW_S < now_s)
+        .is_none_or(|exp| exp.saturating_add(CLOCK_SKEW_S) < now_s)
     {
         return Err("id_token expired");
     }
@@ -366,9 +385,13 @@ mod tests {
     fn only_https_or_loopback() {
         assert!(secure_url("https://accounts.google.com"));
         assert!(secure_url("http://127.0.0.1:8080/x"));
+        assert!(secure_url("http://[::1]:8080/x"));
         assert!(secure_url("http://localhost"));
         assert!(!secure_url("http://accounts.google.com"));
         assert!(!secure_url("http://localhost.evil.com"));
+        assert!(!secure_url("https://"));
+        assert!(!secure_url("javascript:alert(1)"));
+        assert!(!http_url("javascript:alert(1)"));
     }
 
     #[test]

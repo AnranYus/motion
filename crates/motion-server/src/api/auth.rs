@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use motion_proto::{API_PREFIX, Session, error_code};
+use motion_proto::{Session, error_code};
 use serde::Deserialize;
 
 use super::AppState;
@@ -14,31 +14,27 @@ use super::error::{ApiError, ApiResult};
 use super::extract::Viewer;
 use crate::auth::{self, LoginError, Oidc, token_hash};
 
-pub async fn session(State(s): State<Arc<AppState>>, viewer: Viewer) -> Json<Session> {
-    Json(Session {
+pub async fn session(State(s): State<Arc<AppState>>, viewer: Viewer) -> impl IntoResponse {
+    let body = Session {
         admin: viewer.admin,
         email: viewer.email,
         login_available: s.oidc.is_some(),
-    })
+        agent_token: viewer.admin.then(|| s.agent_token.clone()).flatten(),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(body))
 }
 
 /// 跳转响应。登录相关的响应都不允许缓存。
-fn redirect(location: &str, cookies: &[String]) -> Response {
+fn redirect(location: &str, cookies: &[HeaderValue]) -> Response {
     let mut h = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(location) {
         h.insert(header::LOCATION, v);
     }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     for c in cookies {
-        if let Ok(v) = HeaderValue::from_str(c) {
-            h.append(header::SET_COOKIE, v);
-        }
+        h.append(header::SET_COOKIE, c.clone());
     }
     (StatusCode::SEE_OTHER, h).into_response()
-}
-
-fn auth_cookie_path() -> String {
-    format!("{API_PREFIX}/auth")
 }
 
 #[derive(Deserialize)]
@@ -64,15 +60,7 @@ pub async fn login(
             "login provider is unavailable",
         )
     })?;
-    // 回调是从提供方跳回的跨站顶层导航，Strict 的 Cookie 不会被发送，因此这里用 Lax。
-    let cookie = auth::set_cookie(
-        auth::LOGIN_COOKIE,
-        &state,
-        &auth_cookie_path(),
-        600,
-        "Lax",
-        oidc.secure_cookies(),
-    );
+    let cookie = auth::login_cookie(&state, oidc.login_ttl().as_secs(), oidc.secure_cookies());
     Ok(redirect(&url, &[cookie]))
 }
 
@@ -94,14 +82,7 @@ pub async fn callback(
         .as_ref()
         .ok_or_else(|| ApiError::not_found("login is not configured on this server"))?;
     let secure = oidc.secure_cookies();
-    let clear_login = auth::set_cookie(
-        auth::LOGIN_COOKIE,
-        "",
-        &auth_cookie_path(),
-        0,
-        "Lax",
-        secure,
-    );
+    let clear_login = auth::login_cookie("", 0, secure);
     let fail = |reason: &str| {
         redirect(
             &format!("/?login_error={reason}"),
@@ -124,14 +105,7 @@ pub async fn callback(
             let ttl = oidc.session_ttl();
             let token = s.sessions.create(&email, ttl);
             tracing::info!(%email, "administrator logged in");
-            let session = auth::set_cookie(
-                auth::SESSION_COOKIE,
-                &token,
-                "/",
-                ttl.as_secs(),
-                "Strict",
-                secure,
-            );
+            let session = auth::session_cookie(&token, ttl.as_secs(), secure);
             Ok(redirect(&return_to, &[session, clear_login]))
         }
         Err(LoginError::NotAdmin(email)) => {
@@ -151,10 +125,9 @@ pub async fn logout(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         s.sessions.delete(&token_hash(token));
     }
     let secure = s.oidc.as_ref().is_some_and(Oidc::secure_cookies);
-    let clear = auth::set_cookie(auth::SESSION_COOKIE, "", "/", 0, "Strict", secure);
+    let clear = auth::session_cookie("", 0, secure);
     let mut h = HeaderMap::new();
-    if let Ok(v) = HeaderValue::from_str(&clear) {
-        h.insert(header::SET_COOKIE, v);
-    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::SET_COOKIE, clear);
     (StatusCode::NO_CONTENT, h).into_response()
 }

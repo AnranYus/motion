@@ -43,17 +43,18 @@ fn main() -> motion::Result<()> {
         eprintln!("refresh {what:?} failed: {e}");
     }
 
-    let cpu = m.cpu().unwrap();
-    println!(
-        "CPU {:.1}% | load {:?} | temp {:?} | cores: {}",
-        m.cpu_usage().unwrap_or(0.0),
-        cpu.load_average,
-        cpu.temperature,
-        m.core_usage()
-            .map(|u| format!("{u:.0}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    if let Some(cpu) = m.cpu() {
+        println!(
+            "CPU {:.1}% | load {:?} | temp {:?} | cores: {}",
+            m.cpu_usage().unwrap_or(0.0),
+            cpu.load_average,
+            cpu.temperature,
+            m.core_usage()
+                .map(|u| format!("{u:.0}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
     if let Some(mem) = m.memory() {
         println!(
             "MEM {} / {} | swap {} / {}",

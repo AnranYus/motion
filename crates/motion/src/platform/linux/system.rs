@@ -18,11 +18,7 @@ pub fn collect() -> System {
     if let Ok(os) = std::fs::read_to_string("/etc/os-release")
         .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
     {
-        for line in os.lines() {
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let v = v.trim_matches('"');
+        for (k, v) in kv_lines(&os) {
             match k {
                 "NAME" => sys.os_name = v.to_owned(),
                 "VERSION_ID" => sys.os_version = v.to_owned(),
@@ -40,15 +36,15 @@ pub fn collect() -> System {
     }
 
     if let Ok(stat) = std::fs::read("/proc/stat")
-        && let Some(l) = lines(&stat).find(|l| l.starts_with(b"btime "))
+        && let Some(v) = lines(&stat).find_map(|l| l.strip_prefix(b"btime "))
     {
-        sys.boot_time_s = parse_u64(&l[6..]);
+        sys.boot_time_s = parse_u64(v);
     }
 
     if let Ok(mem) = std::fs::read("/proc/meminfo")
-        && let Some(l) = lines(&mem).find(|l| l.starts_with(b"MemTotal:"))
+        && let Some(v) = lines(&mem).find_map(|l| l.strip_prefix(b"MemTotal:"))
     {
-        sys.memory_total = parse_u64(l[9..].trim_ascii_start()) * 1024;
+        sys.memory_total = parse_u64(v.trim_ascii_start()) * 1024;
     }
 
     sys.cpu = cpu_info();
@@ -63,6 +59,10 @@ fn cpu_info() -> CpuInfo {
     let mut physical_id = "0";
 
     for line in text.lines() {
+        if line.trim().is_empty() {
+            physical_id = "0";
+            continue;
+        }
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
@@ -97,16 +97,26 @@ fn cpu_info() -> CpuInfo {
     info
 }
 
+/// 解析 `key="value"` / `key='value'` 格式行（用于 os-release 与 DSM VERSION）。
+fn kv_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines().filter_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        let v = v.trim();
+        let v = v
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(v);
+        Some((k.trim(), v))
+    })
+}
+
 /// 群晖 DSM 的版本文件（`key="value"` 每行一项）→ ("Synology DSM", "7.3.2-86009")。
 fn parse_dsm_version(text: &str) -> Option<(String, String)> {
     let mut product = None;
     let mut build = None;
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let v = v.trim().trim_matches('"');
-        match k.trim() {
+    for (k, v) in kv_lines(text) {
+        match k {
             "productversion" => product = Some(v),
             "buildnumber" => build = Some(v),
             _ => {}

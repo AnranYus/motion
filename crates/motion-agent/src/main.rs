@@ -6,6 +6,13 @@
 //! - Linux 上放宽定时器精度（timer slack），让内核把唤醒与其他事件合并；
 //! - 连接复用，请求体 gzip 压缩。
 
+/// 统一日志宏，供本 crate 所有模块共用。
+macro_rules! info {
+    ($($t:tt)*) => {
+        eprintln!("[motion-agent] {}", format_args!($($t)*))
+    };
+}
+
 mod agent;
 mod client;
 mod convert;
@@ -55,6 +62,10 @@ struct Args {
     #[arg(long)]
     no_cmdline: bool,
 
+    /// 采集进程磁盘 I/O（通常需要 root 权限才能读取其他用户的进程）。
+    #[arg(long)]
+    process_io: bool,
+
     /// HTTP 请求超时（秒）。
     #[arg(long, default_value_t = 10)]
     timeout_s: u64,
@@ -62,12 +73,6 @@ struct Args {
     /// 打印每次上报的详细信息。
     #[arg(short, long)]
     verbose: bool,
-}
-
-macro_rules! info {
-    ($($t:tt)*) => {
-        eprintln!("[motion-agent] {}", format_args!($($t)*))
-    };
 }
 
 /// 网卡地址的检查间隔；变化时重新 Hello 通知 server。
@@ -119,6 +124,9 @@ fn main() {
     if !args.no_cmdline {
         fields |= ProcessFields::CMDLINE;
     }
+    if args.process_io {
+        fields |= ProcessFields::IO;
+    }
     monitor.set_process_fields(fields);
 
     let id = resolve_id(&args);
@@ -146,7 +154,7 @@ fn main() {
     };
     let client = Client::new(
         &args.server,
-        args.token.as_deref(),
+        args.token.as_deref().filter(|t| !t.is_empty()),
         Duration::from_secs(args.timeout_s),
     );
     let mut agent = Agent::new(id, hello, client, args.buffer, args.verbose);
@@ -162,7 +170,8 @@ fn main() {
         }
         let tick = Instant::now();
 
-        let (refresh_procs, send_procs) = agent.plan_processes(tick);
+        // 按理想调度时刻 next_tick 判定进程采样，避免 50 ms timer slack 导致采样间隔翻倍。
+        let (refresh_procs, send_procs) = agent.plan_processes(next_tick);
         let what = if refresh_procs {
             base | Refresh::PROCESSES
         } else {

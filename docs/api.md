@@ -41,6 +41,7 @@
 | 内核版本、agent 版本 | 仅管理员 | 可据此判断已知漏洞 |
 | 原始上报（`report`：网卡名等明细） | 仅管理员 | 公开层只给整理过的字段 |
 | 进程列表 | 仅管理员 | 命令行常含密码、token |
+| 上报令牌（`agent_token`） | 仅管理员 | 防止未授权主机伪造上报 |
 | 删除主机 | 仅管理员 | 写操作 |
 
 ## 接口一览
@@ -109,11 +110,12 @@ motion-server \
 ### GET `/auth/session`
 
 ```json
-{ "admin": true, "email": "alice@example.com", "login_available": true }
+{ "admin": true, "email": "alice@example.com", "login_available": true, "agent_token": "…" }
 ```
 
 - `email` 只在通过 OAuth 登录时出现，用 admin token 访问时没有。
 - `login_available` 表示 server 是否配置了 OAuth，前端据此决定是否显示登录入口。
+- `agent_token` 仅在管理员访问且 server 配置了 `--agent-token` 时出现，供前端接入说明展示；响应带 `Cache-Control: no-store`。
 
 ## 上报：agent → server
 
@@ -194,7 +196,7 @@ agent 以 `server_time_ms - 本地时间` 作为时钟偏差，校正之后所�
     { "name": "nvme0n1", "model": "Samsung SSD 990 PRO 2TB", "total": 2000398934016, "used": 412316860416, "read_bps": 1036185, "write_bps": 4096, "busy_percent": 0.5 },
     { "name": "dm-0", "is_virtual": true, "total": 536870912000, "used": 120259084288, "read_bps": 0, "write_bps": 0, "busy_percent": 0.0 }
   ],
-  "networks": [ { "name": "eth0", "rx_bps": 3686, "tx_bps": 197 }, { "name": "lo", "is_loopback": true, "rx_bps": 0, "tx_bps": 0 } ],
+  "networks": [ { "name": "eth0", "speed_mbps": 1000, "rx_bps": 3686, "tx_bps": 197 }, { "name": "lo", "is_loopback": true, "rx_bps": 0, "tx_bps": 0 } ],
   "gpus": [ { "name": "NVIDIA GeForce RTX 4080", "vendor": "nvidia", "utilization": 30.0, "memory_used": 2147483648, "memory_total": 17179869184, "temperature": 55.0, "power_mw": 85000 } ]
 }
 ```
@@ -297,7 +299,9 @@ GPU 不参与判定：训练、渲染时跑满是正常负载。阈值随 `/agen
 ```
 
 - 每台主机一行，与 `/agents` 同序。第 i 格覆盖 `[start_ms + i × bucket_ms, start_ms + (i+1) × bucket_ms)`，最后一格包含"现在"。
-- **压力** = CPU 与内存占用率中较高的那个；磁盘变化慢、GPU 跑满是常态，都不计入。
+- **压力**由 **CPU（35%）、内存（25%）、磁盘 I/O（20%）、网络（20%）** 四维按混合模型综合计算：`0.5 × 加权均值 + 0.5 × 单项最高值`（缺失维度按其余权重重归一化；GPU 跑满是常态，不计入）：
+  - 磁盘 I/O 取物理硬盘中最高的 `busy_percent`（0–100%）。
+  - 网络取物理非回环网卡中最高的 `max(rx_bps, tx_bps) / (speed_mbps × 125_000) × 100`；网卡未上报 `speed_mbps` 时回退服务端 `--net-speed-mbps`（环境变量 `MOTION_NET_SPEED_MBPS`，默认 `1000` Mbps；设为 `0` 表示忽略未知速率网卡）。
   - `pressure` 是每格的平均值，`peak` 是峰值，都是 0–100 的整数。
 - `offline_s` 是每格的离线秒数，当前正在进行的离线也计入。
   - `pressure` 为 null 且 `offline_s` 为 0 表示"无记录"（主机接入之前）。

@@ -12,6 +12,9 @@ use serde::de::DeserializeOwned;
 /// 小于此大小的请求体不压缩（gzip 头尾约 20 字节，收益为负）。
 const GZIP_THRESHOLD: usize = 512;
 const MAX_RESPONSE: u64 = 1 << 20;
+const JSON_BUF_CAP: usize = 16 * 1024;
+const GZ_BUF_CAP: usize = 4 * 1024;
+const SHRINK_THRESHOLD: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub enum SendError {
@@ -61,8 +64,8 @@ impl Client {
             http,
             base: format!("{}{}", server.trim_end_matches('/'), API_PREFIX),
             auth: token.map(|t| format!("Bearer {t}")),
-            json: Vec::with_capacity(16 * 1024),
-            gz: Vec::with_capacity(4 * 1024),
+            json: Vec::with_capacity(JSON_BUF_CAP),
+            gz: Vec::with_capacity(GZ_BUF_CAP),
         }
     }
 
@@ -101,9 +104,17 @@ impl Client {
             req = req.header("Authorization", auth);
         }
 
-        let mut resp = req
-            .send(payload)
-            .map_err(|e| SendError::Retry(e.to_string()))?;
+        let res = req.send(payload);
+        // 避免某次大进程快照后复用缓冲永久抬高常驻内存。
+        if self.json.capacity() > SHRINK_THRESHOLD {
+            self.json.clear();
+            self.json.shrink_to(JSON_BUF_CAP);
+        }
+        if self.gz.capacity() > SHRINK_THRESHOLD {
+            self.gz.clear();
+            self.gz.shrink_to(GZ_BUF_CAP);
+        }
+        let mut resp = res.map_err(|e| SendError::Retry(e.to_string()))?;
         let status = resp.status().as_u16();
         let bytes = resp
             .body_mut()
@@ -125,8 +136,8 @@ impl Client {
         Err(match (status, code) {
             (404, Some(error_code::UNKNOWN_AGENT)) => SendError::UnknownAgent,
             (401, _) => SendError::Unauthorized,
-            // 达到主机上限属于 server 侧的容量问题，可能恢复。
-            (503, _) | (500..=599, _) | (408 | 429, _) => SendError::Retry(message),
+            // 达到主机上限（503）及 5xx / 408 / 429 属于服务端或网络临时问题，稍后重试。
+            (500..=599, _) | (408 | 429, _) => SendError::Retry(message),
             _ => SendError::Rejected(message),
         })
     }

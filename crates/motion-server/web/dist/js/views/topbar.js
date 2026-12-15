@@ -1,7 +1,7 @@
 // 应用栏（全局操作：接入探针、登录 / 账号）与概况（在线数）。登录结果提示也在这里。
 
 import { $, replay } from "../util.js";
-import { state, counts } from "../state.js";
+import { state } from "../state.js";
 import { loginUrl, logout } from "../api.js";
 import { openConnect } from "./connect.js";
 
@@ -13,6 +13,7 @@ const LOGIN_ERRORS = {
 };
 
 let lastAlive = null;
+let noticeTimer = null;
 
 export function renderTopbar() {
   const loading = !state.ready.snapshot;
@@ -21,7 +22,7 @@ export function renderTopbar() {
   $("#heroValue").hidden = loading;
   $("#heroTotalText").hidden = loading;
   if (!loading) {
-    const c = counts();
+    const c = state.counts;
     const alive = c.all - c.offline;
     const value = $("#heroValue");
     if (lastAlive !== null && lastAlive !== alive) replay(value, "is-bump");
@@ -58,16 +59,22 @@ export function showLoginError() {
   history.replaceState(null, "", location.pathname + (q ? `?${q}` : "") + location.hash);
 }
 
-function showNotice(text) {
+export function showNotice(text) {
   const n = $("#notice");
   n.textContent = text;
   n.hidden = false;
-  clearTimeout(n._timer);
-  n._timer = setTimeout(() => (n.hidden = true), 8000);
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => (n.hidden = true), 8000);
+}
+
+export function hideNotice() {
+  clearTimeout(noticeTimer);
+  noticeTimer = null;
+  $("#notice").hidden = true;
 }
 
 export function bindTopbar() {
-  $("#notice").addEventListener("click", (e) => (e.currentTarget.hidden = true));
+  $("#notice").addEventListener("click", hideNotice);
   $("#connectBtn").addEventListener("click", openConnect);
   $("#logoutBtn").addEventListener("click", async () => {
     await logout();

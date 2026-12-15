@@ -8,7 +8,7 @@
 //!
 //! 未挂载的分区、swap 分区计为未使用。ZFS 等不经过块设备的文件系统暂不统计。
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -28,12 +28,13 @@ struct BlockInfo {
     is_virtual: bool,
     total: u64,
     model: String,
+    seen: bool,
 }
 
 struct Mount {
     c_path: CString,
-    /// 该文件系统占用的盘及分摊比例。
-    owners: Vec<(String, f64)>,
+    /// 该文件系统占用的盘（索引指向 `owner_disks`）及分摊比例。
+    owners: Vec<(usize, f64)>,
 }
 
 pub struct LinuxDisk {
@@ -42,8 +43,10 @@ pub struct LinuxDisk {
     mounts: Vec<Mount>,
     mounts_loaded: bool,
     blocks: Vec<BlockInfo>,
-    /// 本轮每块盘的已用字节数（复用缓冲区）。
-    used: Vec<(String, f64)>,
+    /// 所有挂载项归属的去重块设备名（仅在 reload_mounts 时重建）。
+    owner_disks: Vec<Box<[u8]>>,
+    /// 与 `owner_disks` 等长的每轮累加槽，稳态下零分配。
+    used: Vec<f64>,
 }
 
 impl LinuxDisk {
@@ -54,6 +57,7 @@ impl LinuxDisk {
             mounts: Vec::new(),
             mounts_loaded: false,
             blocks: Vec::new(),
+            owner_disks: Vec::new(),
             used: Vec::new(),
         })
     }
@@ -73,7 +77,11 @@ impl LinuxDisk {
     fn reload_mounts(&mut self) -> io::Result<()> {
         let data = self.mounts_file.read()?;
         self.mounts.clear();
-        let mut seen_devices: Vec<String> = Vec::new();
+        self.owner_disks.clear();
+        // 挂载变化（含热插拔/在线扩容）时刷新块设备容量与型号缓存。
+        self.blocks.clear();
+
+        let mut seen_devices: Vec<Vec<u8>> = Vec::new();
         let mut seen_blocks: Vec<String> = Vec::new();
         for line in lines(data) {
             let mut f = fields(line);
@@ -91,27 +99,48 @@ impl LinuxDisk {
                 continue;
             }
             seen_devices.push(device.clone());
-            let Some(block) = block_name_of(&device, Path::new(&mount_point)) else {
+            let Some(block) = block_name_of(
+                Path::new(OsStr::from_bytes(&device)),
+                Path::new(OsStr::from_bytes(&mount_point)),
+            ) else {
                 continue;
             };
             if seen_blocks.contains(&block) {
                 continue;
             }
-            let mut owners = Vec::new();
-            resolve_owners(Path::new(CLASS_BLOCK), &block, 1.0, 0, &mut owners);
+            let mut raw_owners = Vec::new();
+            resolve_owners(Path::new(CLASS_BLOCK), &block, 1.0, 0, &mut raw_owners);
             seen_blocks.push(block);
+            if raw_owners.is_empty() {
+                continue;
+            }
             let Ok(c_path) = CString::new(mount_point) else {
                 continue;
             };
+            let owners = raw_owners
+                .into_iter()
+                .map(|(disk, w)| {
+                    let b = disk.as_bytes();
+                    let idx = match self.owner_disks.iter().position(|n| &**n == b) {
+                        Some(i) => i,
+                        None => {
+                            self.owner_disks.push(b.into());
+                            self.owner_disks.len() - 1
+                        }
+                    };
+                    (idx, w)
+                })
+                .collect();
             self.mounts.push(Mount { c_path, owners });
         }
+        self.used.resize(self.owner_disks.len(), 0.0);
         self.mounts_loaded = true;
         Ok(())
     }
 }
 
 /// 挂载项对应的块设备名（如 `sda2`、`dm-0`）。
-fn block_name_of(device: &str, mount_point: &Path) -> Option<String> {
+fn block_name_of(device: &Path, mount_point: &Path) -> Option<String> {
     // 挂载源本身是块设备节点时，按它的设备号查 /sys/dev/block。不依赖节点名：
     // 有的系统（如群晖 DSM）的 /dev/mapper/x 是真实设备节点而非指向 /dev/dm-N 的链接。
     if let Ok(m) = fs::metadata(device)
@@ -134,8 +163,8 @@ fn block_name_of(device: &str, mount_point: &Path) -> Option<String> {
 
 /// 设备号 → /sys/dev/block/<major>:<minor> 指向的块设备名。
 fn sys_block_name(dev: u64) -> Option<String> {
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let major = libc::major(dev);
+    let minor = libc::minor(dev);
     let p = fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
     p.file_name().and_then(|n| n.to_str()).map(str::to_owned)
 }
@@ -194,11 +223,23 @@ fn resolve_owners(
 
 fn block_info<'a>(blocks: &'a mut Vec<BlockInfo>, name: &[u8]) -> &'a BlockInfo {
     if let Some(i) = blocks.iter().position(|b| &*b.name == name) {
+        blocks[i].seen = true;
         return &blocks[i];
     }
-    let sys = Path::new("/sys/block").join(std::ffi::OsStr::from_bytes(name));
+    let sys = Path::new("/sys/block").join(OsStr::from_bytes(name));
     // 只统计整盘（/sys/block 下的条目），分区不单独列出。
-    let include = sys.exists() && !name.starts_with(b"loop") && !name.starts_with(b"ram");
+    let include = !name.starts_with(b"loop") && !name.starts_with(b"ram") && sys.exists();
+    if !include {
+        blocks.push(BlockInfo {
+            name: name.into(),
+            include: false,
+            is_virtual: false,
+            total: 0,
+            model: String::new(),
+            seen: true,
+        });
+        return blocks.last().unwrap();
+    }
     let is_virtual = !sys.join("device").exists();
     // size 以 512 字节扇区为单位，与设备的逻辑扇区大小无关。
     let total = read_string(sys.join("size"))
@@ -208,10 +249,11 @@ fn block_info<'a>(blocks: &'a mut Vec<BlockInfo>, name: &[u8]) -> &'a BlockInfo 
     let model = read_string(sys.join("device/model")).unwrap_or_default();
     blocks.push(BlockInfo {
         name: name.into(),
-        include,
+        include: true,
         is_virtual,
         total,
         model,
+        seen: true,
     });
     blocks.last().unwrap()
 }
@@ -222,21 +264,26 @@ impl DiskProbe for LinuxDisk {
             self.reload_mounts()?;
         }
 
-        self.used.clear();
+        self.used.fill(0.0);
         for m in &self.mounts {
             let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
             if unsafe { libc::statvfs(m.c_path.as_ptr(), &mut st) } != 0 {
                 continue;
             }
-            let used = (st.f_blocks as u64).saturating_sub(st.f_bfree as u64) * st.f_frsize as u64;
-            for (disk, w) in &m.owners {
-                match self.used.iter_mut().find(|(n, _)| n == disk) {
-                    Some(e) => e.1 += used as f64 * w,
-                    None => self.used.push((disk.clone(), used as f64 * w)),
-                }
+            let block_size = if st.f_frsize > 0 {
+                st.f_frsize as u64
+            } else {
+                st.f_bsize as u64
+            };
+            let used = (st.f_blocks as u64).saturating_sub(st.f_bfree as u64) * block_size;
+            for &(idx, w) in &m.owners {
+                self.used[idx] += used as f64 * w;
             }
         }
 
+        for b in &mut self.blocks {
+            b.seen = false;
+        }
         let data = self.diskstats.read()?;
         for line in lines(data) {
             let mut f = fields(line);
@@ -249,15 +296,12 @@ impl DiskProbe for LinuxDisk {
             }
             // reads, reads_merged, sectors_read, ms_read, writes, writes_merged,
             // sectors_written, ms_write, in_flight, io_ticks_ms ...
-            let mut v = [0u64; 10];
-            for (slot, x) in v.iter_mut().zip(f) {
-                *slot = parse_u64(x);
-            }
+            let v: [u64; 10] = parse_u64_fields(f);
             let used = self
-                .used
+                .owner_disks
                 .iter()
-                .find(|(n, _)| n.as_bytes() == name)
-                .map_or(0, |(_, u)| *u as u64);
+                .position(|n| &**n == name)
+                .map_or(0, |idx| self.used[idx] as u64);
             let d = out.push();
             set_bytes(&mut d.name, name);
             set_str(&mut d.model, &info.model);
@@ -270,18 +314,21 @@ impl DiskProbe for LinuxDisk {
             d.write_bytes = v[6] * 512;
             d.busy_ms = v[9];
         }
+        self.blocks.retain(|b| b.seen);
         Ok(())
     }
 }
 
-/// 解码 /proc/mounts 中的八进制转义（如 `\040` 表示空格）。
-fn unescape(b: &[u8]) -> String {
+/// 解码 /proc/mounts 中的八进制转义（如 `\040` 表示空格），保留原始字节路径。
+fn unescape(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\'
             && i + 3 < b.len()
-            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+            && (b'0'..=b'3').contains(&b[i + 1])
+            && (b'0'..=b'7').contains(&b[i + 2])
+            && (b'0'..=b'7').contains(&b[i + 3])
         {
             out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
             i += 4;
@@ -290,7 +337,7 @@ fn unescape(b: &[u8]) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[cfg(test)]
@@ -300,8 +347,12 @@ mod tests {
 
     #[test]
     fn unescapes_mount_paths() {
-        assert_eq!(unescape(br"/mnt/my\040disk"), "/mnt/my disk");
-        assert_eq!(unescape(br"/a\"), "/a\\");
+        assert_eq!(unescape(br"/mnt/my\040disk"), b"/mnt/my disk");
+        assert_eq!(unescape(br"/a\"), b"/a\\");
+        // 超出单字节八进制范围（\400+）不溢出，按原样保留。
+        assert_eq!(unescape(br"/bad\400x"), br"/bad\400x");
+        // 合法非 UTF-8 字节序列原样保留，不损毁为 U+FFFD。
+        assert_eq!(unescape(br"/raw\377"), b"/raw\xff");
     }
 
     /// 在临时目录里搭一个迷你 sysfs：

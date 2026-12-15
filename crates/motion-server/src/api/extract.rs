@@ -4,10 +4,12 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Path};
 use axum::http::header;
 use axum::http::request::Parts;
-use motion_proto::is_valid_agent_id;
+use motion_proto::{Redact, is_valid_agent_id};
+use serde::Serialize;
 
 use super::AppState;
 use super::error::{ApiError, ApiResult};
@@ -28,6 +30,16 @@ pub struct Viewer {
     pub email: Option<String>,
     /// 通过会话 Cookie 认证时为会话令牌的哈希，SSE 连接据此在退出登录后断开。
     pub(super) session: Option<String>,
+}
+
+impl Viewer {
+    /// 按当前访问者身份统一执行公开裁剪并返回 JSON，避免处理函数漏调 `redact()`。
+    pub fn json<T: Redact + Serialize>(&self, mut body: T) -> Json<T> {
+        if !self.admin {
+            body.redact();
+        }
+        Json(body)
+    }
 }
 
 impl FromRequestParts<Arc<AppState>> for Viewer {
@@ -110,11 +122,12 @@ impl FromRequestParts<Arc<AppState>> for RemoteAddr {
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip());
         let forwarded = match (&state.client_ip_header, peer) {
-            (Some(name), Some(ip)) if ip.is_loopback() => parts
+            // 双栈监听 [::] 时来自 IPv4 本机代理的连接为 ::ffff:127.0.0.1，需先规范化。
+            (Some(name), Some(ip)) if ip.to_canonical().is_loopback() => parts
                 .headers
                 .get(name)
                 .and_then(|v| v.to_str().ok())
-                // X-Forwarded-For 形式取第一个（最初的客户端）。
+                // X-Forwarded-For 形式取第一个（最初的客户端；部署时应由反向代理覆写/净化该头）。
                 .and_then(|v| v.split(',').next())
                 .and_then(|v| v.trim().parse::<IpAddr>().ok()),
             _ => None,

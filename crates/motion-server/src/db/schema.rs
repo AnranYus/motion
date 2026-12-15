@@ -58,10 +58,19 @@ CREATE TABLE IF NOT EXISTS outages (
 ) WITHOUT ROWID;
 ";
 
-pub fn open_conn(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
-    let c = Connection::open_with_flags(path, flags)?;
+pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open_with_flags(path, OpenFlags::default())?;
     c.busy_timeout(Duration::from_secs(5))?;
     c.pragma_update(None, "journal_mode", "WAL")?;
     c.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(c)
+}
+
+pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    c.busy_timeout(Duration::from_secs(5))?;
     Ok(c)
 }

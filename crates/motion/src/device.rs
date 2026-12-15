@@ -35,6 +35,11 @@ pub trait ProcessProbe {
     fn sample(&mut self, fields: ProcessFields, out: &mut Sink<'_, ProcessSample>) -> Result<()>;
 }
 
+/// 重置被复用的采样结构体：清零标量与 `Option` 字段，对 `String`/`Vec` 仅 `.clear()` 以保留容量。
+pub trait Reset {
+    fn reset(&mut self);
+}
+
 /// 从设备上获取资源信息的统一入口。
 ///
 /// 返回 `None` 表示该平台/机器不支持此资源（例如容器内没有 GPU），
@@ -49,6 +54,14 @@ pub trait Device {
     /// 当前运行系统的静态信息。
     fn system(&self) -> &System;
 
+    /// 本设备实际可提供的资源。
+    fn capabilities(&self) -> Refresh;
+
+    /// 本机所有网卡地址（含 loopback 与链路本地地址，由调用方过滤）。
+    fn interface_addresses(&self) -> Vec<InterfaceAddr> {
+        Vec::new()
+    }
+
     fn cpu(&mut self) -> Option<&mut Self::Cpu>;
     fn memory(&mut self) -> Option<&mut Self::Memory>;
     fn disk(&mut self) -> Option<&mut Self::Disk>;
@@ -58,30 +71,6 @@ pub trait Device {
 
     /// 注册额外的 GPU 采集器（如跨平台的 NVML 后端）。
     fn register_gpu(&mut self, probe: Box<dyn GpuProbe>);
-
-    /// 本设备实际可提供的资源。
-    fn capabilities(&mut self) -> Refresh {
-        let mut c = Refresh::empty();
-        if self.cpu().is_some() {
-            c |= Refresh::CPU;
-        }
-        if self.memory().is_some() {
-            c |= Refresh::MEMORY;
-        }
-        if self.disk().is_some() {
-            c |= Refresh::DISKS;
-        }
-        if self.network().is_some() {
-            c |= Refresh::NETWORKS;
-        }
-        if self.process().is_some() {
-            c |= Refresh::PROCESSES;
-        }
-        if !self.gpus().is_empty() {
-            c |= Refresh::GPUS;
-        }
-        c
-    }
 }
 
 /// 不可实例化的类型，用作平台不支持某资源时的关联类型。
@@ -115,15 +104,14 @@ impl ProcessProbe for Never {
 
 /// 复用上一轮内存的输出缓冲区。
 ///
-/// [`Sink::push`] 优先返回已有元素（其中是**旧数据**），只在容量不足时才分配新元素；
-/// 结束时（drop）截断多余元素。实现方必须覆写返回元素的**每一个字段**，
-/// 字符串用 [`set_str`] 原地覆写以复用其缓冲区。
-pub struct Sink<'a, T: Default> {
+/// [`Sink::push`] 优先复用已有元素并自动调用 [`Reset::reset`] 清零标量字段（保留 `String`/`Vec`
+/// 堆容量），只在容量不足时才分配新元素；结束时（drop）截断多余元素。
+pub struct Sink<'a, T: Default + Reset> {
     vec: &'a mut Vec<T>,
     len: usize,
 }
 
-impl<'a, T: Default> Sink<'a, T> {
+impl<'a, T: Default + Reset> Sink<'a, T> {
     pub fn new(vec: &'a mut Vec<T>) -> Self {
         Self { vec, len: 0 }
     }
@@ -131,6 +119,8 @@ impl<'a, T: Default> Sink<'a, T> {
     pub fn push(&mut self) -> &mut T {
         if self.len == self.vec.len() {
             self.vec.push(T::default());
+        } else {
+            self.vec[self.len].reset();
         }
         self.len += 1;
         &mut self.vec[self.len - 1]
@@ -139,6 +129,11 @@ impl<'a, T: Default> Sink<'a, T> {
     /// 撤销最近一次 `push`（例如进程在读取途中退出）。
     pub fn pop(&mut self) {
         self.len = self.len.saturating_sub(1);
+    }
+
+    /// 回滚到指定长度（例如某个探针中途失败时丢弃其已写入的部分条目）。
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
     }
 
     pub fn len(&self) -> usize {
@@ -150,7 +145,7 @@ impl<'a, T: Default> Sink<'a, T> {
     }
 }
 
-impl<T: Default> Drop for Sink<'_, T> {
+impl<T: Default + Reset> Drop for Sink<'_, T> {
     fn drop(&mut self) {
         self.vec.truncate(self.len);
     }

@@ -2,7 +2,7 @@
 //! 历史指标、离线时段与主机注册信息持久化到 SQLite（见 [`crate::db`]）。
 //!
 //! 锁粒度：全局 `RwLock` 只保护主机表本身（增删时写锁），每个主机有自己的 `Mutex`，
-//! 不同主机的上报互不阻塞。锁内不做磁盘 I/O；大对象通过 `Arc` 共享后在锁外序列化。
+//! 不同主机的上报互不阻塞。锁内不做磁盘 I/O；大对象通过 [`Shared`]（`Arc`）共享后在锁外序列化。
 //!
 //! 状态变化（上报、注册、删除、转为离线）通过 [`Event`] 广播给 SSE 订阅者。
 
@@ -10,13 +10,12 @@ mod agent;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use motion_proto::*;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use tokio::sync::broadcast;
 
 use crate::clock::now_ms;
@@ -29,6 +28,45 @@ pub const WALL_BUCKETS: usize = 96;
 const SPARK_SPAN_MS: u64 = 120_000;
 const WALL_CACHE_TTL: Duration = Duration::from_secs(15);
 
+/// 服务端锁外零克隆序列化包装：不依赖 `serde/rc`，将 `Arc<T>` 直接按 `&T` 序列化。
+#[derive(Debug)]
+pub struct Shared<T: ?Sized>(pub Arc<T>);
+
+impl<T: ?Sized> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized + Serialize> Serialize for Shared<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        (*self.0).serialize(s)
+    }
+}
+
+/// `GET /api/v1/agents/{id}` 的锁外序列化视图（线格式与 [`AgentDetail`] 完全一致）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentDetailView {
+    #[serde(flatten)]
+    pub detail: AgentDetail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<Shared<Report>>,
+}
+
+impl Redact for AgentDetailView {
+    fn redact(&mut self) {
+        self.detail.redact();
+        self.report = None;
+    }
+}
+
+/// `GET /api/v1/agents/{id}/processes` 的锁外序列化视图（线格式与 [`ProcessList`] 完全一致）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessListView {
+    pub timestamp_ms: Option<u64>,
+    pub processes: Shared<[ProcessMetrics]>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
     /// 下发给所有 agent 的采集策略。
@@ -38,28 +76,17 @@ pub struct StoreConfig {
     /// 超过该时长未上报的主机会被清理。
     pub agent_retention: Duration,
     pub metrics_retention: Retention,
-}
-
-impl Default for StoreConfig {
-    fn default() -> Self {
-        Self {
-            agent: AgentConfig {
-                report_interval_ms: 5_000,
-                process_interval_ms: 0,
-                process_limit: 0,
-            },
-            thresholds: Thresholds::default(),
-            max_agents: 10_000,
-            agent_retention: Duration::from_secs(7 * 24 * 3600),
-            metrics_retention: Retention {
-                raw: Duration::from_secs(48 * 3600),
-                rollup: Duration::from_secs(90 * 24 * 3600),
-            },
-        }
-    }
+    /// 网卡未上报物理速率时，用于归一化压力墙网络占比的参考带宽（Mbps）。
+    pub net_speed_mbps: u32,
 }
 
 impl StoreConfig {
+    pub const DEFAULT_RAW_RETENTION_HOURS: u64 = 48;
+    pub const DEFAULT_ROLLUP_RETENTION_DAYS: u64 = 90;
+    pub const DEFAULT_MAX_AGENTS: usize = 10_000;
+    pub const DEFAULT_AGENT_RETENTION_HOURS: u64 = 168;
+    pub const DEFAULT_NET_SPEED_MBPS: u32 = DEFAULT_NET_SPEED_MBPS;
+
     /// 连续 3 次未上报（再加 5 秒网络余量）判为离线。
     pub fn offline_after_ms(&self) -> u64 {
         self.agent.report_interval_ms as u64 * 3 + 5_000
@@ -67,6 +94,22 @@ impl StoreConfig {
 
     pub(super) fn spark_points(&self) -> usize {
         (SPARK_SPAN_MS / self.agent.report_interval_ms.max(1) as u64) as usize + 1
+    }
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self {
+            agent: AgentConfig::DEFAULT,
+            thresholds: Thresholds::default(),
+            max_agents: Self::DEFAULT_MAX_AGENTS,
+            agent_retention: Duration::from_secs(Self::DEFAULT_AGENT_RETENTION_HOURS * 3600),
+            metrics_retention: Retention {
+                raw: Duration::from_secs(Self::DEFAULT_RAW_RETENTION_HOURS * 3600),
+                rollup: Duration::from_secs(Self::DEFAULT_ROLLUP_RETENTION_DAYS * 24 * 3600),
+            },
+            net_speed_mbps: Self::DEFAULT_NET_SPEED_MBPS,
+        }
     }
 }
 
@@ -91,7 +134,10 @@ pub struct Store {
     db: Arc<Db>,
     started: Instant,
     events: broadcast::Sender<Event>,
-    wall_cache: Mutex<Option<(Instant, Arc<Wall>)>>,
+    wall_cache: Mutex<Option<(u64, Instant, Arc<Wall>)>>,
+    wall_gen: AtomicU64,
+    /// 合并并发的压力墙缓存重建请求，避免缓存失效时惊群压垮 SQLite 读连接。
+    wall_build: Mutex<()>,
 }
 
 impl Store {
@@ -104,7 +150,10 @@ impl Store {
         for s in stored {
             max_key = max_key.max(s.key);
             let id = s.id.clone();
-            agents.insert(id, Arc::new(Mutex::new(Agent::from_record(s, now, now_ms))));
+            agents.insert(
+                id,
+                Arc::new(Mutex::new(Agent::from_record(s, &cfg, now, now_ms))),
+            );
         }
         Self {
             cfg,
@@ -114,21 +163,9 @@ impl Store {
             started: now,
             events: broadcast::channel(1024).0,
             wall_cache: Mutex::new(None),
+            wall_gen: AtomicU64::new(0),
+            wall_build: Mutex::new(()),
         }
-    }
-
-    /// 便捷入口：打开 SQLite 并创建独立 [`Store`]（测试或不需要会话存储的场景）。
-    pub fn open(cfg: StoreConfig, db_path: &Path) -> Result<Self, DbError> {
-        let (db, stored, _) = Db::open(db_path, cfg.metrics_retention)?;
-        let n = stored.len();
-        let store = Self::from_db(cfg, Arc::new(db), stored);
-        tracing::info!("loaded {n} agents from {}", db_path.display());
-        Ok(store)
-    }
-
-    /// 提交所有待写入数据并关闭写线程（优雅退出时调用）。
-    pub fn close(&self) {
-        self.db.close();
     }
 
     /// 等待已排队的写入提交完成。
@@ -157,6 +194,7 @@ impl Store {
     }
 
     fn invalidate_wall_cache(&self) {
+        self.wall_gen.fetch_add(1, Ordering::AcqRel);
         *self.wall_cache.lock().unwrap() = None;
     }
 
@@ -194,7 +232,7 @@ impl Store {
         if now_ms.saturating_sub(a.last_seen_ms) > self.cfg.offline_after_ms() {
             self.db.save_outage(a.key, a.last_seen_ms, now_ms);
         }
-        a.last_seen = now;
+        a.last_seen = Some(now);
         a.last_seen_ms = now_ms;
     }
 
@@ -208,39 +246,64 @@ impl Store {
     ) -> Result<HelloAck, StoreError> {
         let now = Instant::now();
         let now_ms = now_ms();
-        let mut created = false;
-        let entry = match self.get(id) {
-            Some(a) => a,
-            None => {
-                let mut map = self.agents.write().unwrap();
-                if !map.contains_key(id) && map.len() >= self.cfg.max_agents {
-                    return Err(StoreError::TooManyAgents);
+        loop {
+            if let Some(entry) = self.get(id) {
+                let mut a = entry.lock().unwrap();
+                if a.removed {
+                    // 并发删除刚刚完成，重试进入新建分支。
+                    continue;
                 }
-                map.entry(id.to_owned())
-                    .or_insert_with(|| {
-                        created = true;
-                        let key = self.next_key.fetch_add(1, Ordering::Relaxed);
-                        Arc::new(Mutex::new(Agent::new(key, now, now_ms)))
-                    })
-                    .clone()
+                self.touch(&mut a, now, now_ms);
+                a.apply_hello(hello, remote);
+                a.status = a.status(&self.cfg, now);
+                self.db.save_agent(a.record(id));
+                let summary = a.summary(id, &self.cfg, now);
+                drop(a);
+                self.broadcast_agent(&summary);
+                return Ok(HelloAck {
+                    server_time_ms: now_ms,
+                    config: self.cfg.agent.versioned(),
+                });
             }
-        };
 
-        let mut a = entry.lock().unwrap();
-        self.touch(&mut a, now, now_ms);
-        a.apply_hello(hello, remote);
-        a.status = a.status(&self.cfg, now);
-        self.db.save_agent(a.record(id));
-        let summary = a.summary(id, &self.cfg, now);
-        drop(a);
-        if created {
+            // 新建主机：先完成初始化再插入全局表，避免并发读取到空白主机。
+            let mut map = self.agents.write().unwrap();
+            if let Some(existing) = map.get(id).cloned() {
+                drop(map);
+                let mut a = existing.lock().unwrap();
+                if a.removed {
+                    continue;
+                }
+                self.touch(&mut a, now, now_ms);
+                a.apply_hello(hello, remote);
+                a.status = a.status(&self.cfg, now);
+                self.db.save_agent(a.record(id));
+                let summary = a.summary(id, &self.cfg, now);
+                drop(a);
+                self.broadcast_agent(&summary);
+                return Ok(HelloAck {
+                    server_time_ms: now_ms,
+                    config: self.cfg.agent.versioned(),
+                });
+            }
+            if map.len() >= self.cfg.max_agents {
+                return Err(StoreError::TooManyAgents);
+            }
+            let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+            let mut fresh = Agent::new(key, Some(now), now_ms);
+            fresh.apply_hello(hello, remote);
+            fresh.status = fresh.status(&self.cfg, now);
+            self.db.save_agent(fresh.record(id));
+            let summary = fresh.summary(id, &self.cfg, now);
+            map.insert(id.to_owned(), Arc::new(Mutex::new(fresh)));
+            drop(map);
             self.invalidate_wall_cache();
+            self.broadcast_agent(&summary);
+            return Ok(HelloAck {
+                server_time_ms: now_ms,
+                config: self.cfg.agent.versioned(),
+            });
         }
-        self.broadcast_agent(&summary);
-        Ok(HelloAck {
-            server_time_ms: now_ms,
-            config: self.cfg.agent.versioned(),
-        })
     }
 
     pub fn report(
@@ -254,6 +317,10 @@ impl Store {
         let now = Instant::now();
         let now_ms = now_ms();
         let mut a = entry.lock().unwrap();
+        if a.removed {
+            return Err(StoreError::UnknownAgent);
+        }
+        let prev_status = a.status;
         self.touch(&mut a, now, now_ms);
         if let Some(r) = remote {
             let addr = r.to_canonical().to_string();
@@ -266,7 +333,7 @@ impl Store {
         let duplicate = a.last_seq.is_some_and(|last| report.seq <= last);
         if !duplicate {
             a.last_seq = Some(report.seq);
-            let t = report.totals();
+            let (t, metrics) = report.summarize_with_net_speed(self.cfg.net_speed_mbps);
             self.db.save_point(
                 a.key,
                 now_ms,
@@ -283,10 +350,12 @@ impl Store {
                     disk_write: t.disk_write_bps,
                 },
             );
-            a.apply_report(report, &t, self.cfg.spark_points());
+            a.apply_report(report, metrics, self.cfg.spark_points());
         }
         a.status = a.status(&self.cfg, now);
-        let summary = (!duplicate).then(|| a.summary(id, &self.cfg, now));
+        // 即使序号重复，只要状态发生恢复（例如 Offline → Online）也必须广播。
+        let summary =
+            (!duplicate || a.status != prev_status).then(|| a.summary(id, &self.cfg, now));
         drop(a);
         if let Some(s) = summary {
             self.broadcast_agent(&s);
@@ -349,16 +418,16 @@ impl Store {
         }
     }
 
-    pub fn detail(&self, id: &str) -> Option<AgentDetail> {
+    pub fn detail(&self, id: &str) -> Option<AgentDetailView> {
         let entry = self.get(id)?;
         let a = entry.lock().unwrap();
-        Some(a.detail(id, &self.cfg, Instant::now()))
+        (!a.removed).then(|| a.detail(id, &self.cfg, Instant::now()))
     }
 
-    pub fn processes(&self, id: &str) -> Option<ProcessList> {
+    pub fn processes(&self, id: &str) -> Option<ProcessListView> {
         let entry = self.get(id)?;
         let a = entry.lock().unwrap();
-        Some(a.process_list())
+        (!a.removed).then(|| a.process_list())
     }
 
     /// 从数据库读取历史，阻塞调用（异步上下文中应放到 `spawn_blocking`）。
@@ -368,21 +437,44 @@ impl Store {
         since_ms: u64,
         max_points: usize,
     ) -> Option<Result<MetricSeries, DbError>> {
-        let key = self.get(id)?.lock().unwrap().key;
+        let key = {
+            let entry = self.get(id)?;
+            let a = entry.lock().unwrap();
+            if a.removed {
+                return None;
+            }
+            a.key
+        };
         Some(self.db.metrics(key, since_ms, now_ms(), max_points))
     }
 
     /// 压力墙。结果缓存 15 秒：除最后一格外每 15 分钟才变化一次，不必每个请求都查库。
     /// 阻塞调用（异步上下文中应放到 `spawn_blocking`）。
     pub fn wall(&self) -> Result<Arc<Wall>, DbError> {
-        if let Some((at, w)) = &*self.wall_cache.lock().unwrap()
-            && at.elapsed() < WALL_CACHE_TTL
-        {
-            return Ok(w.clone());
+        if let Some(w) = self.cached_wall() {
+            return Ok(w);
         }
+        // 串行化缓存未命中时的重建，避免并发请求同时全量扫描 SQLite。
+        let _build = self.wall_build.lock().unwrap();
+        if let Some(w) = self.cached_wall() {
+            return Ok(w);
+        }
+        let epoch = self.wall_gen.load(Ordering::Acquire);
         let wall = Arc::new(self.compute_wall(now_ms())?);
-        *self.wall_cache.lock().unwrap() = Some((Instant::now(), wall.clone()));
+        let mut cache = self.wall_cache.lock().unwrap();
+        if self.wall_gen.load(Ordering::Acquire) == epoch {
+            *cache = Some((epoch, Instant::now(), wall.clone()));
+        }
         Ok(wall)
+    }
+
+    fn cached_wall(&self) -> Option<Arc<Wall>> {
+        let epoch = self.wall_gen.load(Ordering::Acquire);
+        let guard = self.wall_cache.lock().unwrap();
+        match &*guard {
+            Some((g, at, w)) if *g == epoch && at.elapsed() < WALL_CACHE_TTL => Some(w.clone()),
+            _ => None,
+        }
     }
 
     fn compute_wall(&self, now_ms: u64) -> Result<Wall, DbError> {
@@ -407,8 +499,9 @@ impl Store {
                 if let Some(since) = offline_since {
                     d.outages.push((since, now_ms));
                 }
+                let outages = merge_intervals(d.outages);
                 let overlap = |from: u64, to: u64| -> u64 {
-                    d.outages
+                    outages
                         .iter()
                         .map(|&(s, e)| e.min(to).saturating_sub(s.max(from)))
                         .sum()
@@ -445,8 +538,12 @@ impl Store {
 
     pub fn remove(&self, id: &str) -> bool {
         let removed = self.agents.write().unwrap().remove(id);
-        if let Some(a) = &removed {
-            self.db.delete_agent(a.lock().unwrap().key);
+        if let Some(entry) = &removed {
+            let mut a = entry.lock().unwrap();
+            a.removed = true;
+            let key = a.key;
+            self.db.delete_agent(key);
+            drop(a);
             self.invalidate_wall_cache();
             self.broadcast_removed(id);
         }
@@ -455,12 +552,14 @@ impl Store {
 
     /// 清理超过保留期限未上报的主机，返回清理数量。
     pub fn gc(&self) -> usize {
-        let now = Instant::now();
+        let now_ms = now_ms();
+        let retention_ms = self.cfg.agent_retention.as_millis() as u64;
         let mut removed = Vec::new();
-        self.agents.write().unwrap().retain(|id, a| {
-            let a = a.lock().unwrap();
-            let keep = now.saturating_duration_since(a.last_seen) < self.cfg.agent_retention;
+        self.agents.write().unwrap().retain(|id, entry| {
+            let mut a = entry.lock().unwrap();
+            let keep = now_ms.saturating_sub(a.last_seen_ms) < retention_ms;
             if !keep {
+                a.removed = true;
                 self.db.delete_agent(a.key);
                 removed.push(id.clone());
             }
@@ -476,13 +575,52 @@ impl Store {
     }
 }
 
+/// 合并重叠的离线时间区间，防止主机在查询瞬间恢复上线导致离线时长被重复累加。
+fn merge_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    intervals.retain(|&(s, e)| e > s);
+    intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn store(cfg: StoreConfig) -> (Store, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        (Store::open(cfg, &dir.path().join("t.db")).unwrap(), dir)
+    struct TestStore {
+        store: Store,
+        db: Arc<Db>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl TestStore {
+        fn open(cfg: StoreConfig) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, stored, _) =
+                Db::open(&dir.path().join("t.db"), cfg.metrics_retention).unwrap();
+            let db = Arc::new(db);
+            let store = Store::from_db(cfg, db.clone(), stored);
+            Self {
+                store,
+                db,
+                _dir: dir,
+            }
+        }
+    }
+
+    fn open_at(cfg: StoreConfig, path: &std::path::Path) -> (Store, Arc<Db>) {
+        let (db, stored, _) = Db::open(path, cfg.metrics_retention).unwrap();
+        let db = Arc::new(db);
+        (Store::from_db(cfg, db.clone(), stored), db)
     }
 
     fn hello() -> Hello {
@@ -518,27 +656,40 @@ mod tests {
 
     #[test]
     fn report_requires_hello() {
-        let (s, _d) = store(StoreConfig::default());
+        let ts = TestStore::open(StoreConfig::default());
         assert_eq!(
-            s.report("a", report(0, 1, 1.0), None).unwrap_err(),
+            ts.store.report("a", report(0, 1, 1.0), None).unwrap_err(),
             StoreError::UnknownAgent
         );
-        s.hello("a", hello(), None).unwrap();
-        assert!(s.report("a", report(0, 1, 1.0), None).is_ok());
+        ts.store.hello("a", hello(), None).unwrap();
+        assert!(ts.store.report("a", report(0, 1, 1.0), None).is_ok());
     }
 
     #[test]
-    fn duplicates_are_ignored() {
-        let (s, _d) = store(StoreConfig::default());
+    fn duplicates_are_ignored_but_recovery_broadcasts() {
+        let ts = TestStore::open(StoreConfig::default());
         let base = now_ms() - 10_000;
-        s.hello("a", hello(), None).unwrap();
+        ts.store.hello("a", hello(), None).unwrap();
         for i in 0..5 {
-            s.report("a", report(i, base + i * 1000, i as f32), None)
+            ts.store
+                .report("a", report(i, base + i * 1000, i as f32), None)
                 .unwrap();
         }
-        s.report("a", report(4, base + 9000, 99.0), None).unwrap(); // 重试的重复包
-        s.flush();
-        let m = s.metrics("a", 0, 100).unwrap().unwrap();
+        // 模拟进入离线状态后重试同一 seq=4：指标不重复入库，但状态恢复必须广播。
+        {
+            let entry = ts.store.get("a").unwrap();
+            let mut a = entry.lock().unwrap();
+            a.status = AgentStatus::Offline;
+            a.last_seen = None;
+        }
+        let mut rx = ts.store.subscribe();
+        ts.store
+            .report("a", report(4, base + 9000, 99.0), None)
+            .unwrap();
+        let ev = rx.try_recv().expect("recovery must broadcast SSE event");
+        assert_eq!(ev.name, "agent");
+        ts.store.flush();
+        let m = ts.store.metrics("a", 0, 100).unwrap().unwrap();
         assert_eq!(
             m.cpu,
             [Some(0.0), Some(1.0), Some(2.0), Some(3.0), Some(4.0)]
@@ -547,12 +698,13 @@ mod tests {
 
     #[test]
     fn status_follows_thresholds() {
-        let (s, _d) = store(StoreConfig::default());
+        let ts = TestStore::open(StoreConfig::default());
+        let s = &ts.store;
         s.hello("a", hello(), None).unwrap();
-        let status = |s: &Store| s.overview().agents[0].status;
-        assert_eq!(status(&s), AgentStatus::Online);
+        let status = || s.overview().agents[0].status;
+        assert_eq!(status(), AgentStatus::Online);
         s.report("a", report(0, 1, 80.0), None).unwrap();
-        assert_eq!(status(&s), AgentStatus::Warning);
+        assert_eq!(status(), AgentStatus::Warning);
         let mut r = report(1, 2, 10.0);
         r.disks = vec![DiskMetrics {
             name: "sda".into(),
@@ -561,12 +713,13 @@ mod tests {
             ..Default::default()
         }];
         s.report("a", r, None).unwrap();
-        assert_eq!(status(&s), AgentStatus::Critical, "fullest disk ≥ 95%");
+        assert_eq!(status(), AgentStatus::Critical, "fullest disk ≥ 95%");
     }
 
     #[test]
     fn summary_has_display_fields_and_spark() {
-        let (s, _d) = store(StoreConfig::default());
+        let ts = TestStore::open(StoreConfig::default());
+        let s = &ts.store;
         let mut h = hello();
         h.name = Some("  web-01  ".into());
         h.tags = vec!["prod".into(), "prod".into(), " ".into(), "东京".into()];
@@ -589,34 +742,52 @@ mod tests {
         assert!(a.spark.gpu.is_empty());
         assert_eq!(a.latest.as_ref().unwrap().memory, Some(20.0));
         let detail = s.detail("a").unwrap();
-        assert_eq!(detail.remote_addr.as_deref(), Some("192.168.1.9"));
+        assert_eq!(detail.detail.remote_addr.as_deref(), Some("192.168.1.9"));
         assert!(detail.report.is_some());
     }
 
     #[test]
-    fn state_survives_restart() {
+    fn state_survives_restart_and_stale_agent_stays_offline_for_gc() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         let base = now_ms() - 5_000;
         {
-            let s = Store::open(StoreConfig::default(), &path).unwrap();
+            let (s, db) = open_at(StoreConfig::default(), &path);
             let mut h = hello();
             h.tags = vec!["db".into()];
             s.hello("a", h, None).unwrap();
             s.hello("b", hello(), None).unwrap();
             s.report("a", report(0, base, 42.0), None).unwrap();
-            s.close();
+            // 伪造 b 为 10 天前最后上报，重启后必须仍是离线且能被 gc 清理（即使宿主机刚开机）。
+            {
+                let b = s.get("b").unwrap();
+                let mut b = b.lock().unwrap();
+                b.last_seen_ms = now_ms() - 10 * 86_400_000;
+                db.save_agent(b.record("b"));
+            }
+            db.close();
         }
-        let s = Store::open(StoreConfig::default(), &path).unwrap();
+        let (s, db) = open_at(StoreConfig::default(), &path);
         assert_eq!(s.len(), 2);
         assert_eq!(s.metrics("a", 0, 10).unwrap().unwrap().cpu, [Some(42.0)]);
         assert_eq!(s.overview().agents[0].tags, ["db"]);
+        assert_eq!(
+            s.overview()
+                .agents
+                .iter()
+                .find(|a| a.id == "b")
+                .unwrap()
+                .status,
+            AgentStatus::Offline
+        );
+        assert_eq!(s.gc(), 1, "10-day stale agent must expire on gc");
         s.hello("c", hello(), None).unwrap();
-        let keys: Vec<i64> = ["a", "b", "c"]
+        let keys: Vec<i64> = ["a", "c"]
             .iter()
             .map(|id| s.get(id).unwrap().lock().unwrap().key)
             .collect();
-        assert_eq!(keys, [1, 2, 3], "new agents never reuse keys");
+        assert_eq!(keys, [1, 3], "new agents never reuse keys");
+        db.close();
     }
 
     #[test]
@@ -624,7 +795,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {
-            let s = Store::open(StoreConfig::default(), &path).unwrap();
+            let (s, db) = open_at(StoreConfig::default(), &path);
             let mut rx = s.subscribe();
             s.hello("a", hello(), None).unwrap();
             assert_eq!(s.wall().unwrap().agents.len(), 1);
@@ -636,15 +807,41 @@ mod tests {
                 .map(|e| e.name)
                 .collect();
             assert_eq!(names, ["agent", "agent", "removed"]);
-            s.close();
+            db.close();
         }
-        let s = Store::open(StoreConfig::default(), &path).unwrap();
+        let (s, db) = open_at(StoreConfig::default(), &path);
         assert_eq!(s.len(), 0);
+        db.close();
+    }
+
+    #[test]
+    fn stale_backfilled_report_does_not_overwrite_newer_processes() {
+        let ts = TestStore::open(StoreConfig::default());
+        let now = now_ms();
+        ts.store.hello("a", hello(), None).unwrap();
+        let mut newer = report(1, now, 10.0);
+        newer.processes = Some(vec![ProcessMetrics {
+            pid: 99,
+            name: "new".into(),
+            ..Default::default()
+        }]);
+        ts.store.report("a", newer, None).unwrap();
+        let mut older = report(2, now - 60_000, 10.0);
+        older.processes = Some(vec![ProcessMetrics {
+            pid: 1,
+            name: "old".into(),
+            ..Default::default()
+        }]);
+        ts.store.report("a", older, None).unwrap();
+        let list = ts.store.processes("a").unwrap();
+        assert_eq!(list.timestamp_ms, Some(now));
+        assert_eq!(list.processes.0[0].pid, 99);
     }
 
     #[test]
     fn config_is_sent_when_version_differs() {
-        let (s, _d) = store(StoreConfig::default());
+        let ts = TestStore::open(StoreConfig::default());
+        let s = &ts.store;
         let ack = s.hello("a", hello(), None).unwrap();
         assert_eq!(ack.config.config.report_interval_ms, 5000);
         let mut r = report(0, 1, 0.0);
@@ -655,18 +852,22 @@ mod tests {
     }
 
     #[test]
-    fn wall_tracks_offline_and_uptime() {
-        let (s, _d) = store(StoreConfig::default());
+    fn wall_tracks_offline_merges_overlaps_and_uptime() {
+        let ts = TestStore::open(StoreConfig::default());
+        let s = &ts.store;
         let now = now_ms();
         s.hello("a", hello(), None).unwrap();
         {
-            // 模拟：接入于 2 小时前，最后一次上报在 30 分钟前（当前离线）。
+            // 模拟：接入于 2 小时前，最后一次上报在 30 分钟前（当前离线），且数据库里已有重叠记录。
             let a = s.get("a").unwrap();
             let mut a = a.lock().unwrap();
             a.registered_ms = now - 2 * 3_600_000;
             a.last_seen_ms = now - 30 * 60_000;
-            a.last_seen = Instant::now() - Duration::from_secs(30 * 60);
+            a.last_seen = None;
+            ts.db
+                .save_outage(a.key, now - 30 * 60_000, now - 10 * 60_000);
         }
+        ts.db.flush();
         let w = s.compute_wall(now).unwrap();
         let row = &w.agents[0];
         assert_eq!(row.offline_s.len(), WALL_BUCKETS);
