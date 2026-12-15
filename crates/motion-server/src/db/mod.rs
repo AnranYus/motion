@@ -1,7 +1,8 @@
 //! SQLite 持久化。
 //!
-//! - **写**：唯一的写线程独占一个连接，从有界通道接收写请求，每秒（或攒满一批）
-//!   在一个事务里提交。请求处理路径只做非阻塞 `try_send`，永远不等磁盘。
+//! - **写**：唯一的写线程独占一个连接，从保序队列接收写请求，每秒（或攒满一批）
+//!   在一个事务里提交。高吞吐指标点有界非阻塞（满时丢弃），关键控制操作（主机增删、
+//!   会话增删、离线记录与 Flush）永不丢弃。
 //! - **读**：独立的只读连接；WAL 模式下读写互不阻塞。
 //! - **分层保留**：原始点保留 `raw_retention`；写线程每 5 分钟把原始点聚合为
 //!   5 分钟均值（`metrics_5m`），保留 `rollup_retention`，并清理过期数据。
@@ -12,24 +13,24 @@ mod query;
 mod schema;
 mod writer;
 
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use motion_proto::MetricSeries;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 
 use crate::clock::now_ms;
-use schema::{SCHEMA, open_conn};
-use writer::{Write, writer_loop};
+use schema::{SCHEMA, open_reader, open_writer};
+use writer::{Write, WriteQueue, writer_loop};
 
 pub use rusqlite::Error as DbError;
 
 pub const ROLLUP_MS: u64 = 5 * 60 * 1000;
-const CHANNEL_CAPACITY: usize = 100_000;
+const MAX_PENDING_POINTS: usize = 100_000;
 
 /// 一个历史点。`None` 写入为 SQL NULL。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -86,7 +87,7 @@ pub struct WallData {
 }
 
 pub struct Db {
-    tx: Mutex<Option<SyncSender<Write>>>,
+    queue: Arc<(Mutex<WriteQueue>, Condvar)>,
     reader: Mutex<Connection>,
     writer: Mutex<Option<JoinHandle<()>>>,
     retention: Retention,
@@ -102,7 +103,7 @@ impl Db {
         path: &Path,
         retention: Retention,
     ) -> rusqlite::Result<(Self, Vec<AgentRecord>, Vec<SessionRecord>)> {
-        let w = open_conn(path, OpenFlags::default())?;
+        let w = open_writer(path)?;
         w.execute_batch(SCHEMA)?;
 
         let agents = {
@@ -138,19 +139,25 @@ impl Db {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let reader = open_conn(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let reader = open_reader(path)?;
+        let queue = Arc::new((
+            Mutex::new(WriteQueue {
+                items: VecDeque::with_capacity(1024),
+                pending_points: 0,
+                flush_pending: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let q_writer = queue.clone();
         let writer = std::thread::Builder::new()
             .name("motion-db-writer".into())
-            .spawn(move || writer_loop(w, rx, retention))
+            .spawn(move || writer_loop(w, q_writer, retention))
             .expect("spawn db writer");
 
         Ok((
             Self {
-                tx: Mutex::new(Some(tx)),
+                queue,
                 reader: Mutex::new(reader),
                 writer: Mutex::new(Some(writer)),
                 retention,
@@ -161,36 +168,56 @@ impl Db {
         ))
     }
 
-    fn send(&self, w: Write) {
-        let guard = self.tx.lock().unwrap();
-        let Some(tx) = guard.as_ref() else { return };
-        match tx.try_send(w) {
-            Ok(()) => {}
-            // 磁盘跟不上时丢弃而不是阻塞请求；按 2 的幂次打印，避免刷屏。
-            Err(TrySendError::Full(_)) => {
-                let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::warn!("db write queue full, {n} writes dropped so far");
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => {}
+    /// 推送控制类写入（主机、离线、删除、会话、Flush），严格保序且绝不因指标洪峰丢弃。
+    fn send_ctrl(&self, w: Write) {
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if q.closed {
+            return;
+        }
+        let wake = matches!(w, Write::Flush(_)) || q.items.is_empty();
+        if matches!(w, Write::Flush(_)) {
+            q.flush_pending = true;
+        }
+        q.items.push_back(w);
+        if wake {
+            cvar.notify_one();
         }
     }
 
     pub fn save_agent(&self, record: AgentRecord) {
-        self.send(Write::Agent(Box::new(record)));
+        self.send_ctrl(Write::Agent(Box::new(record)));
     }
 
     pub fn save_point(&self, agent: i64, seen_ms: u64, point: Point) {
-        self.send(Write::Point {
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if q.closed {
+            return;
+        }
+        if q.pending_points >= MAX_PENDING_POINTS {
+            drop(q);
+            // 磁盘跟不上时仅丢弃高吞吐指标点而不是阻塞请求；按 2 的幂次打印，避免刷屏。
+            let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!("db point queue full, {n} metric points dropped so far");
+            }
+            return;
+        }
+        let wake = q.items.is_empty();
+        q.pending_points += 1;
+        q.items.push_back(Write::Point {
             agent,
             seen_ms,
             point,
         });
+        if wake {
+            cvar.notify_one();
+        }
     }
 
     pub fn save_outage(&self, agent: i64, start_ms: u64, end_ms: u64) {
-        self.send(Write::Outage {
+        self.send_ctrl(Write::Outage {
             agent,
             start_ms,
             end_ms,
@@ -198,27 +225,32 @@ impl Db {
     }
 
     pub fn delete_agent(&self, agent: i64) {
-        self.send(Write::Delete(agent));
+        self.send_ctrl(Write::Delete(agent));
     }
 
     pub fn save_session(&self, s: SessionRecord) {
-        self.send(Write::Session(s));
+        self.send_ctrl(Write::Session(s));
     }
 
     pub fn delete_session(&self, token_hash: String) {
-        self.send(Write::DeleteSession(token_hash));
+        self.send_ctrl(Write::DeleteSession(token_hash));
     }
 
     /// 等待此前排队的写入全部提交。
     pub fn flush(&self) {
         let (tx, rx) = mpsc::channel();
-        self.send(Write::Flush(tx));
+        self.send_ctrl(Write::Flush(tx));
         let _ = rx.recv_timeout(Duration::from_secs(30));
     }
 
     /// 提交剩余写入并结束写线程。
     pub fn close(&self) {
-        self.tx.lock().unwrap().take();
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock.lock().unwrap();
+            q.closed = true;
+            cvar.notify_one();
+        }
         if let Some(h) = self.writer.lock().unwrap().take() {
             let _ = h.join();
         }
@@ -294,8 +326,8 @@ mod tests {
         db.save_point(1, now, point(now - 1000, 90.0));
         db.flush();
 
-        let w = open_conn(&dir.path().join("t.db"), OpenFlags::default()).unwrap();
-        maintenance(&w, retention, now).unwrap();
+        let mut w = open_writer(&dir.path().join("t.db")).unwrap();
+        maintenance(&mut w, retention, now).unwrap();
         let raw: i64 = w
             .query_row("SELECT count(*) FROM metrics_raw", [], |r| r.get(0))
             .unwrap();
@@ -308,10 +340,16 @@ mod tests {
             [Some(90.0)]
         );
         assert!(db.metrics(2, 0, now, 1000).unwrap().t.is_empty());
+        // 极大 since_ms 不应回绕为负数。
+        assert!(db.metrics(1, u64::MAX, now, 1000).unwrap().t.is_empty());
+        // 再次以非 5 分钟整点时间运行维护（raw_retention = 1h），不破坏边界桶。
+        maintenance(&mut w, retention, now + 60_000).unwrap();
+        let m2 = db.metrics(1, 0, now + 60_000, 1000).unwrap();
+        assert_eq!(m2.cpu, [Some(15.0), Some(90.0)]);
     }
 
     #[test]
-    fn wall_combines_rollup_and_raw() {
+    fn wall_combines_rollup_and_raw_without_granularity_bias() {
         let dir = tempfile::tempdir().unwrap();
         let retention = Retention {
             raw: Duration::from_secs(48 * 3600),
@@ -321,24 +359,49 @@ mod tests {
         db.save_agent(agent(1));
         let bucket = 3 * ROLLUP_MS; // 15 分钟
         let start = 1000 * bucket;
-        // 第 0 格：三个 5 分钟桶，压力 10/20/90 → 已聚合；第 2 格：尚未聚合的原始点。
-        for (k, p) in [10.0, 20.0, 90.0].into_iter().enumerate() {
-            db.save_point(1, 0, point(start + k as u64 * ROLLUP_MS + 1000, p));
+        // 第 0 格：前两个 5m 桶在 metrics_5m（90, 90），第三个 5m 桶是 40 条 5s 原始点（10）。
+        // 正确 5m 预聚合平均应为 (90 + 90 + 10) / 3 ≈ 63.33，而不是按条数拉低到 ~13.8。
+        db.save_point(1, 0, point(start + 1000, 90.0));
+        db.save_point(1, 0, point(start + ROLLUP_MS + 1000, 90.0));
+        for k in 0..40 {
+            db.save_point(1, 0, point(start + 2 * ROLLUP_MS + k * 5_000, 10.0));
         }
-        db.save_point(1, 0, point(start + 2 * bucket + 1000, 40.0));
-        db.save_point(1, 0, point(start + 2 * bucket + 6000, 60.0));
         db.save_outage(1, start + bucket + 60_000, start + bucket + 120_000);
         db.flush();
-        let w = open_conn(&dir.path().join("t.db"), OpenFlags::default()).unwrap();
-        // 以第 1 格起点为「现在」做一次聚合：第 0 格进入 5 分钟表，第 2 格仍是原始数据。
-        maintenance(&w, retention, start + bucket).unwrap();
+        let mut w = open_writer(&dir.path().join("t.db")).unwrap();
+        // 水位推进到第 0 格的第 2 个 5m 桶末尾：前两个 5m 桶已聚合，第 3 个仍在 metrics_raw。
+        maintenance(&mut w, retention, start + 2 * ROLLUP_MS).unwrap();
 
         let rows = db.wall(&[1], start, bucket, 3).unwrap();
-        assert_eq!(rows[0].pressure, [Some(40.0), None, Some(50.0)]);
-        assert_eq!(rows[0].peak, [Some(90.0), None, Some(60.0)]);
+        let p0 = rows[0].pressure[0].unwrap();
+        assert!(
+            (p0 - 63.33).abs() < 0.2,
+            "expected ~63.33 without 5m/5s weighting bias, got {p0}"
+        );
+        assert_eq!(rows[0].peak[0], Some(90.0));
+        assert_eq!(rows[0].pressure[1], None);
         assert_eq!(
             rows[0].outages,
             [(start + bucket + 60_000, start + bucket + 120_000)]
         );
+    }
+
+    #[test]
+    fn metrics_respects_max_points_even_when_agent_clock_is_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let retention = Retention {
+            raw: Duration::from_secs(48 * 3600),
+            rollup: Duration::from_secs(86400 * 30),
+        };
+        let (db, _, _) = Db::open(&dir.path().join("t.db"), retention).unwrap();
+        db.save_agent(agent(1));
+        let now = 1_000_000_000u64;
+        // 写入 50 个时钟超前于 now 的点，限制 max_points = 5。
+        for i in 0..50 {
+            db.save_point(1, now, point(now + 60_000 + i * 1000, 50.0));
+        }
+        db.flush();
+        let m = db.metrics(1, 0, now, 5).unwrap();
+        assert!(m.t.len() <= 6, "got {} points for max_points=5", m.t.len());
     }
 }
